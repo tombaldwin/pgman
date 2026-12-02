@@ -28,6 +28,11 @@ pub const SENT_FILE: &str = "journal.sent";
 /// Events per `put-log-events` call: well inside its limits (10,000
 /// events, 1 MB), and a command line of a few tens of kilobytes.
 const BATCH: usize = 50;
+/// The most a batch's `--log-events` value may hold, roughly: it is one
+/// argument, and Linux refuses one over 128 KiB (`MAX_ARG_STRLEN`). A
+/// dump to a post-quantum key carries a ~2 KB recipient, so 50 of them
+/// would pass it.
+const BATCH_BYTES: usize = 64 * 1024;
 /// CloudWatch refuses an event older than 14 days: one older than this,
 /// from before the group was set, isn't sent (it would block every event
 /// after it).
@@ -121,10 +126,20 @@ pub fn batches<'a>(events: &[&'a Event]) -> Vec<Vec<&'a Event>> {
     let mut sorted: Vec<&Event> = events.to_vec();
     sorted.sort_by_key(|e| e.ts);
     let mut out: Vec<Vec<&Event>> = Vec::new();
+    let mut bytes = 0;
     for e in sorted {
+        // Its message, escaped once more inside the array, and the
+        // timestamp and operator around it.
+        let size = 2 * outgoing(e, None).to_string().len() + 128;
         match out.last_mut() {
-            Some(b) if b.len() < BATCH && e.ts - b[0].ts < SPAN => b.push(e),
-            _ => out.push(vec![e]),
+            Some(b) if b.len() < BATCH && e.ts - b[0].ts < SPAN && bytes + size <= BATCH_BYTES => {
+                bytes += size;
+                b.push(e);
+            }
+            _ => {
+                bytes = size;
+                out.push(vec![e]);
+            }
         }
     }
     out
@@ -441,6 +456,26 @@ mod tests {
             !text.contains("/Users/") && !text.contains("db.internal"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_batch_of_dumps_to_long_keys_stays_one_argument_linux_takes() {
+        let key = format!("age:age1pq1{}", "q".repeat(1950));
+        let many: Vec<Event> = (0..50u64)
+            .map(|i| {
+                let mut e = ev(Kind::Dump, &format!("e{i}"), 1_000 + i, Some("p"), "c");
+                e.encrypted = Some(key.clone());
+                e
+            })
+            .collect();
+        let refs: Vec<&Event> = many.iter().collect();
+        let b = batches(&refs);
+        assert!(b.len() > 1, "split by size: {}", b.len());
+        assert_eq!(b.iter().map(Vec::len).sum::<usize>(), 50);
+        for batch in &b {
+            let arg = log_events(batch, Some("tom"));
+            assert!(arg.len() <= 128 * 1024, "{}", arg.len());
+        }
     }
 
     #[test]
