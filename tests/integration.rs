@@ -14244,6 +14244,65 @@ fn mcp_execute_asks_calls_sent_together_one_at_a_time() {
     let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }
 
+/// The warning after a wrong answer follows the database however it is
+/// named next, and stays on the question mis-answered until that one is
+/// confirmed, whatever else is confirmed meanwhile.
+#[test]
+fn mcp_execute_warns_after_a_wrong_answer_until_that_question_is_confirmed() {
+    let home = scratch_home("mcp-exec-warn", WRITABLE_PROFILE);
+    let t = it_name("execwarn");
+    let _ = on("pgman_test", &format!("DROP TABLE IF EXISTS {t}"));
+    on(
+        "pgman_test",
+        &format!("CREATE TABLE {t} (id int PRIMARY KEY, value text)"),
+    )
+    .unwrap();
+    on(
+        "pgman_test",
+        &format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b')"),
+    )
+    .unwrap();
+    let mut s = ExecSession::start_with(&home, false);
+    let at = |sql: String| serde_json::json!({"environment": "it-dev", "server": "local", "database": "pgman_test", "sql": sql});
+    let tick = || serde_json::json!({"action": "accept", "content": {"run": true}});
+    let a = format!("UPDATE {t} SET value = 'x' WHERE id = 1");
+    let (text, is_error, _) = s.call(
+        2,
+        at(a.clone()),
+        serde_json::json!({"action": "accept", "content": {"run": false}}),
+    );
+    assert!(is_error && text.contains("asks to retry"), "{text}");
+    // Another statement on the same database, named as a connection.
+    let (text, is_error, asked) = s.call(
+        3,
+        serde_json::json!({"connection": "solo", "sql": format!("UPDATE {t} SET value = 'y' WHERE id = 2")}),
+        tick(),
+    );
+    let message = asked.unwrap();
+    assert!(message.starts_with("WARNING: asked again"), "{message}");
+    assert!(!is_error, "{text}");
+    // Confirming that one leaves the warning's record on the first.
+    let (text, is_error, asked) = s.call(4, at(a), tick());
+    let message = asked.unwrap();
+    assert!(
+        message.starts_with("Asked again after a wrong answer: the same statement"),
+        "{message}"
+    );
+    assert!(!is_error, "{text}");
+    // And confirming the first forgets it.
+    let (_, _, asked) = s.call(
+        5,
+        at(format!("UPDATE {t} SET value = 'z' WHERE id = 1")),
+        serde_json::json!({"action": "accept", "content": {"run": false}}),
+    );
+    let message = asked.unwrap();
+    assert!(message.starts_with("Run this statement"), "{message}");
+    assert_eq!(value_of(&t, 1).as_deref(), Some("x"));
+    assert_eq!(value_of(&t, 2).as_deref(), Some("y"));
+    s.finish();
+    let _ = on("pgman_test", &format!("DROP TABLE {t}"));
+}
+
 /// A protected environment, and a statement safety.toml refuses, are
 /// confirmed by typing the environment's name; a standby is refused
 /// before anything is asked.

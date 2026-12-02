@@ -501,7 +501,7 @@ impl Server {
             plan.expect,
         );
         let name = plan.confirm_name().to_string();
-        let earlier = self.unconfirmed_execute(&name);
+        let earlier = self.unconfirmed_execute(&name, &plan.endpoint);
         if let Some(note) = retry_note(earlier.as_ref(), &this) {
             message = format!("{note}\n\n{message}");
         }
@@ -513,18 +513,18 @@ impl Server {
             // the operator meant to answer, so they're asked again, and
             // told whether the next question is this one.
             if refused_outright(&answer) {
-                self.set_unconfirmed_execute(&name, None);
+                self.forget_unconfirmed_execute(&name, &plan.endpoint, None);
                 self.remember_execute_decline(&named, &plan.endpoint);
                 return Err(format!(
                     "nothing run: {why}. That answer is final: don't call execute again unless the operator asks"
                 ));
             }
-            self.set_unconfirmed_execute(&name, Some(this));
+            self.record_unconfirmed_execute(&name, this);
             return Err(format!(
                 "nothing run: {why}. Call execute again only if the operator asks to retry"
             ));
         }
-        self.set_unconfirmed_execute(&name, None);
+        self.forget_unconfirmed_execute(&name, &plan.endpoint, Some(&this));
         let how = if plan.typed_reason().is_some() {
             "typed the name"
         } else {

@@ -196,24 +196,42 @@ impl Server {
         }
     }
 
-    /// Whether a statement for `named` went unconfirmed this session:
-    /// asked before planning, by name.
-    /// The question last answered Accept but unconfirmed for `name`.
-    pub(crate) fn unconfirmed_execute(&self, name: &str) -> Option<(String, String, u64)> {
-        self.unconfirmed_execute.lock().ok()?.get(name).cloned()
+    /// The question last answered Accept but unconfirmed for `name`, or
+    /// for the same database named another way (`endpoint`).
+    pub(crate) fn unconfirmed_execute(
+        &self,
+        name: &str,
+        endpoint: &str,
+    ) -> Option<(String, String, u64)> {
+        let u = self.unconfirmed_execute.lock().ok()?;
+        u.get(name)
+            .or_else(|| u.values().find(|q| q.0 == endpoint))
+            .cloned()
     }
 
-    /// Records the question answered Accept but unconfirmed for `name`;
-    /// `None` forgets it once one is confirmed or declined.
-    pub(crate) fn set_unconfirmed_execute(&self, name: &str, now: Option<(String, String, u64)>) {
+    /// Records the question answered Accept but unconfirmed for `name`.
+    pub(crate) fn record_unconfirmed_execute(&self, name: &str, q: (String, String, u64)) {
         if let Ok(mut u) = self.unconfirmed_execute.lock() {
-            match now {
-                Some(q) => u.insert(name.to_string(), q),
-                None => u.remove(name),
-            };
+            u.insert(name.to_string(), q);
         }
     }
 
+    /// Forgets what is recorded for `name` or `endpoint`; with `only`,
+    /// just a record of that question, so confirming another one leaves
+    /// the warning on the one mis-answered.
+    pub(crate) fn forget_unconfirmed_execute(
+        &self,
+        name: &str,
+        endpoint: &str,
+        only: Option<&(String, String, u64)>,
+    ) {
+        if let Ok(mut u) = self.unconfirmed_execute.lock() {
+            u.retain(|k, q| !((k == name || q.0 == endpoint) && only.is_none_or(|o| o == q)));
+        }
+    }
+
+    /// Whether a statement for `named` went unconfirmed this session:
+    /// asked before planning, by name.
     pub(crate) fn execute_declined(&self, named: &crate::inventory::execute::Named) -> bool {
         self.declined_execute
             .lock()
