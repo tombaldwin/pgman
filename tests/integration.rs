@@ -14131,7 +14131,11 @@ fn mcp_execute_counts_shows_and_runs_one_update_once_confirmed() {
         at(format!("DELETE FROM {t} WHERE id = 2")),
         serde_json::json!({"action": "decline"}),
     );
-    assert!(asked.is_some(), "an untick isn't a decline: {text}");
+    let message = asked.expect("an untick isn't a decline");
+    assert!(
+        message.starts_with("WARNING: asked again after a wrong answer, but NOT the question"),
+        "another statement after an untick says so: {message}"
+    );
     assert!(is_error && text.contains("That answer is final"), "{text}");
     let (text, is_error, asked) = s.call(
         7,
@@ -14245,7 +14249,11 @@ fn mcp_execute_takes_the_typed_name_where_protected_or_lifted_and_never_a_standb
         ),
         serde_json::json!({"action": "decline"}),
     );
-    assert!(asked.is_some(), "a wrong name isn't a decline: {text}");
+    let message = asked.expect("a wrong name isn't a decline");
+    assert!(
+        message.starts_with("Asked again after a wrong answer: the same statement"),
+        "{message}"
+    );
     assert!(is_error && text.contains("That answer is final"), "{text}");
     let (text, is_error, asked) = s.call(
         7,

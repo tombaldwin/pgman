@@ -489,23 +489,37 @@ impl Server {
                 "the operator didn't confirm a statement for that database, named another way, earlier in this session; nothing asked, nothing run".to_string()
             );
         }
-        let (message, schema) = execute_request(&plan);
+        let (mut message, schema) = execute_request(&plan);
+        let this = (
+            plan.endpoint.clone(),
+            plan.checked.statement.clone(),
+            plan.expect,
+        );
+        let name = plan.confirm_name().to_string();
+        let earlier = self.unconfirmed_execute(&name);
+        if let Some(note) = retry_note(earlier.as_ref(), &this) {
+            message = format!("{note}\n\n{message}");
+        }
         let answer = self.elicit(&message, schema).await?;
         if let Err(why) = execute_confirmed(&plan, &answer) {
             crate::inventory::execute::audit_not_confirmed(&plan, &why);
             // A decline is remembered, so a statement reworded isn't
             // asked again. A wrong name or an untick came with Accept:
-            // the operator meant to answer, so they're asked again.
+            // the operator meant to answer, so they're asked again, and
+            // told whether the next question is this one.
             if refused_outright(&answer) {
+                self.set_unconfirmed_execute(&name, None);
                 self.remember_execute_decline(&named, &plan.endpoint);
                 return Err(format!(
                     "nothing run: {why}. That answer is final: don't call execute again unless the operator asks"
                 ));
             }
+            self.set_unconfirmed_execute(&name, Some(this));
             return Err(format!(
                 "nothing run: {why}. Call execute again only if the operator asks to retry"
             ));
         }
+        self.set_unconfirmed_execute(&name, None);
         let how = if plan.typed_reason().is_some() {
             "typed the name"
         } else {
@@ -1708,6 +1722,24 @@ pub fn execute_request(plan: &crate::inventory::execute::ExecPlan) -> (String, V
 
 /// How much of the current values the question shows.
 const BEFORE_SHOWN_CHARS: usize = 1500;
+
+/// What a question asked after a wrong answer for the same name says
+/// first: whether it is the statement, on the database, with the rows,
+/// the operator last answered — so one swapped in isn't confirmed by a
+/// name retyped from habit. Each is (endpoint, statement, rows). Pure.
+pub fn retry_note(
+    earlier: Option<&(String, String, u64)>,
+    now: &(String, String, u64),
+) -> Option<String> {
+    let earlier = earlier?;
+    Some(if earlier == now {
+        "Asked again after a wrong answer: the same statement, on the same database.".to_string()
+    } else {
+        "WARNING: asked again after a wrong answer, but NOT the question you answered: \
+         the statement, the database or the rows differ. Read it before you confirm."
+            .to_string()
+    })
+}
 
 /// Whether the operator turned the question down — Decline, cancel, or
 /// no action — rather than accepting with a wrong name or no tick. Only
@@ -3299,6 +3331,25 @@ mod tests {
         )
         .is_err());
         assert!(execute_confirmed(&plan, &json!({"action": "decline"})).is_err());
+        // Asked again after a wrong answer: the same, or not.
+        let q = |e: &str, s: &str, n: u64| (e.to_string(), s.to_string(), n);
+        let first = q("db1", "UPDATE t SET a = 1 WHERE id = 1", 1);
+        assert_eq!(retry_note(None, &first), None);
+        assert!(retry_note(Some(&first), &first)
+            .unwrap()
+            .contains("the same statement"));
+        for other in [
+            q("db1", "UPDATE t SET a = 1 WHERE id > 0", 1),
+            q("db2", "UPDATE t SET a = 1 WHERE id = 1", 1),
+            q("db1", "UPDATE t SET a = 1 WHERE id = 1", 2),
+        ] {
+            assert!(
+                retry_note(Some(&first), &other)
+                    .unwrap()
+                    .contains("NOT the question"),
+                "{other:?}"
+            );
+        }
         // Only turning the question down is remembered; an Accept with
         // a wrong name or no tick is asked again.
         assert!(refused_outright(&json!({"action": "decline"})));

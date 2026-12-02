@@ -124,6 +124,12 @@ pub struct Server {
     /// The endpoints of those: the same database named another way is
     /// the same answer.
     declined_endpoints: Mutex<std::collections::HashSet<String>>,
+    /// The name a statement takes confirmed by (`ExecPlan::confirm_name`)
+    /// → the endpoint, statement and rows of the question last answered
+    /// Accept but unconfirmed (a wrong name, no tick), which is asked
+    /// again: the next question for that name says whether it is the
+    /// same one.
+    unconfirmed_execute: Mutex<std::collections::HashMap<String, (String, String, u64)>>,
     /// (environment, server, database) → the ref a confirmed dry run read
     /// its patches at, and the commit it resolved to: an apply at the
     /// same ref must find the same commit.
@@ -150,6 +156,7 @@ impl Server {
             declined: Mutex::new(std::collections::HashSet::new()),
             declined_execute: Mutex::new(std::collections::HashSet::new()),
             declined_endpoints: Mutex::new(std::collections::HashSet::new()),
+            unconfirmed_execute: Mutex::new(std::collections::HashMap::new()),
             dry_runs: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -185,6 +192,22 @@ impl Server {
 
     /// Whether a statement for `named` went unconfirmed this session:
     /// asked before planning, by name.
+    /// The question last answered Accept but unconfirmed for `name`.
+    pub(crate) fn unconfirmed_execute(&self, name: &str) -> Option<(String, String, u64)> {
+        self.unconfirmed_execute.lock().ok()?.get(name).cloned()
+    }
+
+    /// Records the question answered Accept but unconfirmed for `name`;
+    /// `None` forgets it once one is confirmed or declined.
+    pub(crate) fn set_unconfirmed_execute(&self, name: &str, now: Option<(String, String, u64)>) {
+        if let Ok(mut u) = self.unconfirmed_execute.lock() {
+            match now {
+                Some(q) => u.insert(name.to_string(), q),
+                None => u.remove(name),
+            };
+        }
+    }
+
     pub(crate) fn execute_declined(&self, named: &crate::inventory::execute::Named) -> bool {
         self.declined_execute
             .lock()
