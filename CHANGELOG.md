@@ -13,7 +13,9 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   the session. It refuses that one call, and the operator is asked again
   next time. Only a Decline is final, as with `apply_patches`.
   `execute`'s next question says first whether it is the statement just
-  mis-answered, or warns that it isn't.
+  mis-answered, or warns that it isn't, however the database is named,
+  until that statement is confirmed. Two `execute` calls sent together
+  are asked one after the other.
 - MCP `apply_patches` no longer tells the agent a wrong name is final.
   A question that gets no answer (a timeout, a client gone) now tells the
   agent that nothing was done or remembered.
