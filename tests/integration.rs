@@ -14086,7 +14086,7 @@ fn mcp_execute_counts_shows_and_runs_one_update_once_confirmed() {
     assert!(is_error && text.contains("pass expect_rows"), "{text}");
     let mut counted = at(insert);
     counted["expect_rows"] = 1.into();
-    // An untick runs nothing, and is final for that database.
+    // An untick runs nothing, and the operator is asked again next time.
     let (text, is_error, asked) = s.call(
         5,
         counted,
@@ -14099,8 +14099,19 @@ fn mcp_execute_counts_shows_and_runs_one_update_once_confirmed() {
         "{message}"
     );
     assert!(is_error && text.contains("didn't tick run"), "{text}");
-    assert!(text.contains("That answer is final"), "{text}");
+    assert!(
+        text.contains("only if the operator asks to retry"),
+        "{text}"
+    );
     assert_eq!(value_of(&t, 3), None);
+    // A decline runs nothing, and is final for that database.
+    let (text, is_error, asked) = s.call(
+        6,
+        at(format!("DELETE FROM {t} WHERE id = 2")),
+        serde_json::json!({"action": "decline"}),
+    );
+    assert!(asked.is_some(), "an untick isn't a decline: {text}");
+    assert!(is_error && text.contains("That answer is final"), "{text}");
     let (text, is_error, asked) = s.call(
         7,
         at(format!("DELETE FROM {t} WHERE id = 2")),
@@ -14185,8 +14196,8 @@ fn mcp_execute_takes_the_typed_name_where_protected_or_lifted_and_never_a_standb
     );
     assert!(asked.is_none());
     assert!(is_error && text.contains("is a replica"), "{text}");
-    // A tick isn't the name; and that answer is final for it-prod, and
-    // for it-dev, on the same database.
+    // A tick isn't the name; nothing runs, and the operator is asked
+    // again next time.
     let (text, is_error, _) = s.call(
         3,
         at(
@@ -14197,6 +14208,24 @@ fn mcp_execute_takes_the_typed_name_where_protected_or_lifted_and_never_a_standb
         serde_json::json!({"action": "accept", "content": {"run": true}}),
     );
     assert!(is_error && text.contains("doesn't match it-prod"), "{text}");
+    assert!(
+        text.contains("only if the operator asks to retry"),
+        "{text}"
+    );
+    assert_ne!(value_of(&t, 1).as_deref(), Some("q"));
+    // A decline is final for it-prod, and for it-dev, on the same
+    // database.
+    let (text, is_error, asked) = s.call(
+        4,
+        at(
+            "it-prod",
+            "local",
+            format!("UPDATE {t} SET value = 'q' WHERE id = 1"),
+        ),
+        serde_json::json!({"action": "decline"}),
+    );
+    assert!(asked.is_some(), "a wrong name isn't a decline: {text}");
+    assert!(is_error && text.contains("That answer is final"), "{text}");
     let (text, is_error, asked) = s.call(
         7,
         at(

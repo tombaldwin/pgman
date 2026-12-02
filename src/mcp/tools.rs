@@ -199,7 +199,7 @@ pub fn tool_table() -> Value {
         },
         {
             "name": "execute",
-            "description": "Run ONE INSERT, UPDATE or DELETE on an environment's database (`environment`, `server`, `database`) or a connection's (`connection`, from connections.toml), once, after the OPERATOR confirms it through an elicitation prompt (a protected environment — `protected = true`, or a name containing \"prod\" — by typing its name; likewise a statement that changes every row, or one safety.toml refuses). Plans first, read-only: an UPDATE or DELETE of one table (an UPDATE's FROM list and a DELETE's USING list included) is counted with its own WHERE, and an UPDATE's current values of the columns it sets are read, so the operator sees how many rows change and what is overwritten; anything else gets the planner's estimate and is refused without `expect_rows`, so nothing runs unchecked. The operator is shown the exact statement. It then runs in one transaction with a 5s lock_timeout and a 30s statement_timeout, and is ROLLED BACK unless it changed the rows confirmed: `expect_rows`, else the count. A database safety.toml keeps read-only, or a statement its guards block, is shown to the operator, who may lift that for this one run by typing the environment's name; nothing the agent passes lifts it, and a project's .pgman/pgman.toml [safety] refusal is never lifted. The audit line in pgman's log records the statement, the target, the rows changed and the values it overwrote, except those of a column whose name says secret (password, token, key, hash…). CAVEATS: refused under --read-only, by a client that can't elicit, on a replica or standby, and for anything but one INSERT, UPDATE or DELETE without parameters ($1): schema changes go through apply_patches; DO, CALL, a CTE, MERGE, SET and transaction control are for the operator. The count is of the statement's own table: triggers, cascades and functions it calls run too, and are neither counted nor checked. Any answer but a confirmation is final for that database this session. The count and the run are moments apart: another session's change in between makes the counts differ, and it rolls back. If the call times out, the statement may have committed: check before calling again.",
+            "description": "Run ONE INSERT, UPDATE or DELETE on an environment's database (`environment`, `server`, `database`) or a connection's (`connection`, from connections.toml), once, after the OPERATOR confirms it through an elicitation prompt (a protected environment — `protected = true`, or a name containing \"prod\" — by typing its name; likewise a statement that changes every row, or one safety.toml refuses). Plans first, read-only: an UPDATE or DELETE of one table (an UPDATE's FROM list and a DELETE's USING list included) is counted with its own WHERE, and an UPDATE's current values of the columns it sets are read, so the operator sees how many rows change and what is overwritten; anything else gets the planner's estimate and is refused without `expect_rows`, so nothing runs unchecked. The operator is shown the exact statement. It then runs in one transaction with a 5s lock_timeout and a 30s statement_timeout, and is ROLLED BACK unless it changed the rows confirmed: `expect_rows`, else the count. A database safety.toml keeps read-only, or a statement its guards block, is shown to the operator, who may lift that for this one run by typing the environment's name; nothing the agent passes lifts it, and a project's .pgman/pgman.toml [safety] refusal is never lifted. The audit line in pgman's log records the statement, the target, the rows changed and the values it overwrote, except those of a column whose name says secret (password, token, key, hash…). CAVEATS: refused under --read-only, by a client that can't elicit, on a replica or standby, and for anything but one INSERT, UPDATE or DELETE without parameters ($1): schema changes go through apply_patches; DO, CALL, a CTE, MERGE, SET and transaction control are for the operator. The count is of the statement's own table: triggers, cascades and functions it calls run too, and are neither counted nor checked. A Decline is final for that database this session; a wrong name or an unticked box refuses that statement only. The count and the run are moments apart: another session's change in between makes the counts differ, and it rolls back. If the call times out, the statement may have committed: check before calling again.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -410,7 +410,7 @@ impl Server {
             }
         }
         let answer = self.elicit(&message, schema).await?;
-        if answer.get("action").and_then(Value::as_str) != Some("accept") {
+        if refused_outright(&answer) {
             self.remember_decline(&environment, &server, &database);
         }
         if let Err(why) = confirmed(&plan, &answer) {
@@ -492,13 +492,18 @@ impl Server {
         let (message, schema) = execute_request(&plan);
         let answer = self.elicit(&message, schema).await?;
         if let Err(why) = execute_confirmed(&plan, &answer) {
-            // Any answer but a confirmation: a decline, an untick, a
-            // wrong name. Each statement is a new question, so a
-            // remembered decline is what stops one being reworded.
-            self.remember_execute_decline(&named, &plan.endpoint);
             crate::inventory::execute::audit_not_confirmed(&plan, &why);
+            // A decline is remembered, so a statement reworded isn't
+            // asked again. A wrong name or an untick came with Accept:
+            // the operator meant to answer, so they're asked again.
+            if refused_outright(&answer) {
+                self.remember_execute_decline(&named, &plan.endpoint);
+                return Err(format!(
+                    "nothing run: {why}. That answer is final: don't call execute again unless the operator asks"
+                ));
+            }
             return Err(format!(
-                "nothing run: {why}. That answer is final: don't call execute again unless the operator asks"
+                "nothing run: {why}. Call execute again only if the operator asks to retry"
             ));
         }
         let how = if plan.typed_reason().is_some() {
@@ -1703,6 +1708,13 @@ pub fn execute_request(plan: &crate::inventory::execute::ExecPlan) -> (String, V
 
 /// How much of the current values the question shows.
 const BEFORE_SHOWN_CHARS: usize = 1500;
+
+/// Whether the operator turned the question down — Decline, cancel, or
+/// no action — rather than accepting with a wrong name or no tick. Only
+/// that is remembered for the rest of the session. Pure.
+pub fn refused_outright(answer: &Value) -> bool {
+    answer.get("action").and_then(Value::as_str) != Some("accept")
+}
 
 /// Whether the operator's answer confirms `plan`. Pure.
 pub fn execute_confirmed(
@@ -3287,6 +3299,17 @@ mod tests {
         )
         .is_err());
         assert!(execute_confirmed(&plan, &json!({"action": "decline"})).is_err());
+        // Only turning the question down is remembered; an Accept with
+        // a wrong name or no tick is asked again.
+        assert!(refused_outright(&json!({"action": "decline"})));
+        assert!(refused_outright(&json!({"action": "cancel"})));
+        assert!(refused_outright(&json!({})));
+        assert!(!refused_outright(
+            &json!({"action": "accept", "content": {"run": false}})
+        ));
+        assert!(!refused_outright(
+            &json!({"action": "accept", "content": {"environment": "dmeo"}})
+        ));
         // An uncounted one is checked against expect_rows.
         let mut uncounted = plan.clone();
         (uncounted.rows, uncounted.expect, uncounted.estimate) = (None, 3, Some(4));
