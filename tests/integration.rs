@@ -14212,7 +14212,7 @@ fn mcp_execute_asks_one_question_at_a_time() {
             let (text, is_error) =
                 reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
             assert!(
-                is_error && text.contains("another execute is waiting"),
+                is_error && text.contains("another execute is being planned or waits"),
                 "{text}"
             );
             refused = Some(frame);

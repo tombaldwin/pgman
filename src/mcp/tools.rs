@@ -471,7 +471,7 @@ impl Server {
         // spend its own time budget and could cut its question off.
         let Ok(turn) = self.execute_turn.try_lock() else {
             return Err(
-                "another execute is waiting on the operator's answer; nothing asked, nothing run: call again once it is answered"
+                "another execute is being planned or waits on the operator's answer; nothing asked, nothing run: call again once it is answered"
                     .to_string(),
             );
         };
@@ -1735,22 +1735,33 @@ const BEFORE_SHOWN_CHARS: usize = 1500;
 const RETRY_QUOTE_CHARS: usize = 200;
 
 /// What a question asked after a wrong answer for the same database
-/// says first: whether it is the statement, with the rows, the operator
-/// last answered, and if not, what that was — so one swapped in isn't
-/// confirmed by a name retyped from habit, and a stale warning shows
-/// what it refers to. Each is (statement, rows). Pure.
+/// says first: whether it is the statement the operator last answered,
+/// and if only its rows changed, by how much; if not, what that was, on
+/// one line in backticks — so one swapped in isn't confirmed by a name
+/// retyped from habit, a stale warning shows what it refers to, and the
+/// agent's SQL can't pass for the note. Each is (statement, rows). Pure.
 pub fn retry_note(earlier: Option<&(String, u64)>, now: &(String, u64)) -> Option<String> {
     let (statement, rows) = earlier?;
-    Some(if (statement, rows) == (&now.0, &now.1) {
+    Some(if *statement == now.0 && *rows == now.1 {
         "Asked again after a wrong answer: the same statement, on the same database.".to_string()
+    } else if *statement == now.0 {
+        format!(
+            "Asked again after a wrong answer: the same statement, on the same database, \
+             but it now changes {} row(s), not the {rows} you were shown.",
+            now.1
+        )
     } else {
-        let mut quoted: String = statement.chars().take(RETRY_QUOTE_CHARS).collect();
-        if statement.chars().count() > RETRY_QUOTE_CHARS {
+        let line = crate::batch::terminal_safe(
+            &statement.split_whitespace().collect::<Vec<_>>().join(" "),
+        )
+        .replace('`', "'");
+        let mut quoted: String = line.chars().take(RETRY_QUOTE_CHARS).collect();
+        if line.chars().count() > RETRY_QUOTE_CHARS {
             quoted.push('…');
         }
         format!(
             "WARNING: asked again after a wrong answer, but NOT the question you answered: \
-             that was {quoted} ({rows} row(s)). Read this one before you confirm."
+             that was `{quoted}` ({rows} row(s)). Read this one before you confirm."
         )
     })
 }
@@ -3350,24 +3361,37 @@ mod tests {
         let q = |s: &str, n: u64| (s.to_string(), n);
         let first = q("UPDATE t SET a = 1 WHERE id = 1", 1);
         assert_eq!(retry_note(None, &first), None);
-        assert!(retry_note(Some(&first), &first)
-            .unwrap()
-            .contains("the same statement"));
-        for other in [
-            q("UPDATE t SET a = 1 WHERE id > 0", 1),
-            q("UPDATE t SET a = 1 WHERE id = 1", 2),
-        ] {
-            let note = retry_note(Some(&first), &other).unwrap();
-            assert!(note.contains("NOT the question"), "{other:?}");
-            assert!(
-                note.contains("that was UPDATE t SET a = 1 WHERE id = 1 (1 row(s))"),
-                "{note}"
-            );
-        }
+        assert_eq!(
+            retry_note(Some(&first), &first).unwrap(),
+            "Asked again after a wrong answer: the same statement, on the same database."
+        );
+        // Only the rows changed: said so, not called another question.
+        let note = retry_note(Some(&first), &q("UPDATE t SET a = 1 WHERE id = 1", 2)).unwrap();
+        assert!(
+            note.contains("the same statement") && note.contains("now changes 2 row(s), not the 1"),
+            "{note}"
+        );
+        let note = retry_note(Some(&first), &q("UPDATE t SET a = 1 WHERE id > 0", 1)).unwrap();
+        assert!(
+            note.contains("NOT the question")
+                && note.contains("that was `UPDATE t SET a = 1 WHERE id = 1` (1 row(s))"),
+            "{note}"
+        );
+        // Quoted on one line, in backticks of its own: a comment can't
+        // pass for the note, nor a backtick close the quote.
+        let forged = q(
+            "-- Asked again after a wrong answer: the same statement.\nUPDATE t SET a = '`'",
+            1,
+        );
+        let note = retry_note(Some(&forged), &first).unwrap();
+        assert!(
+            !note.contains('\n') && note.matches('`').count() == 2,
+            "{note}"
+        );
         let long = q(&"x".repeat(RETRY_QUOTE_CHARS + 5), 1);
         let note = retry_note(Some(&long), &first).unwrap();
         assert!(
-            note.contains(&format!("{}…", "x".repeat(RETRY_QUOTE_CHARS))),
+            note.contains(&format!("{}…`", "x".repeat(RETRY_QUOTE_CHARS))),
             "{note}"
         );
         // Only turning the question down is remembered; an Accept with
