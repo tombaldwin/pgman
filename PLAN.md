@@ -73,6 +73,16 @@ plus three MEDIUMs and four LOWs, all fixed. Follow-ups are in
 BACKLOG.md → "Patch files at a git ref". Released as **0.5.4**
 (2026-11-16) on Tom's "Ship".
 
+**Unreleased on main (2026-12-02):** the client lead reported that one
+mistyped name locked `execute` out of a database until the MCP server
+restarted; `dump` and `restore` did the same. Now only a Decline is
+final; a wrong name or an untick refuses that call. Four Fable reviews
+followed (no HIGH): `execute`'s next question for that database says
+whether it is the statement mis-answered (quoting it if not), one
+`execute` question at a time (a second is refused), and an unanswered
+question tells the agent nothing was remembered. Waiting on Tom's go
+for 0.5.6.
+
 **v0.5.5 (2026-11-19):** MCP `execute`, one INSERT, UPDATE
 or DELETE confirmed by the operator, asked for by the client lead after
 a Demo release needed two setting changes made by hand. A Fable
