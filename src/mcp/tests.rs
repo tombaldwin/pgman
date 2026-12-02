@@ -220,11 +220,12 @@ async fn serve_answers_each_request_and_exits_when_input_closes() {
 async fn an_elicitation_goes_out_and_its_answer_comes_back() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let s = Arc::new(server());
-    assert!(s
-        .elicit("q", json!({}))
-        .await
-        .unwrap_err()
-        .contains("declared no elicitation"));
+    let err = s.elicit("q", json!({})).await.unwrap_err();
+    assert!(
+        err.contains("declared no elicitation")
+            && err.ends_with("call again only if the operator asks"),
+        "{err}"
+    );
     let (mut to_server, server_in) = tokio::io::duplex(1 << 16);
     let (server_out, from_server) = tokio::io::duplex(1 << 16);
     let serving = tokio::spawn(serve(

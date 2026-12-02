@@ -257,6 +257,15 @@ impl Server {
     /// declare elicitation; an error answer, a closed stream or no answer
     /// within [`ELICIT_TIMEOUT`] is an `Err`.
     pub(crate) async fn elicit(&self, message: &str, schema: Value) -> Result<Value, String> {
+        // No answer is neither a confirmation nor a decline: the agent
+        // is told so, as it is after a wrong one.
+        self.ask(message, schema).await.map_err(|why| {
+            format!("{why}: nothing done, nothing remembered; call again only if the operator asks")
+        })
+    }
+
+    /// [`Server::elicit`], its errors as they happen.
+    async fn ask(&self, message: &str, schema: Value) -> Result<Value, String> {
         if !self.client_info().1 {
             return Err("the client can't be asked (it declared no elicitation)".to_string());
         }
@@ -322,11 +331,7 @@ impl Server {
             }
             Err(why) => tracing::warn!(target: "pgman::mcp", id = %id, "no answer: {why}"),
         }
-        // No answer is neither a confirmation nor a decline: the agent
-        // is told so, as it is after a wrong one.
-        answer.map_err(|why| {
-            format!("{why}: nothing done, nothing remembered; call again only if the operator asks")
-        })
+        answer
     }
 
     /// A response frame from the client: hand it to the request waiting
