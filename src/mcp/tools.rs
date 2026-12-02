@@ -466,6 +466,8 @@ impl Server {
                     .ok_or("expect_rows must be a non-negative integer")?,
             ),
         };
+        // One execute at a time, from the decline checks to the answer.
+        let _turn = self.execute_turn.lock().await;
         if self.execute_declined(&named) {
             return Err(
                 "the operator didn't confirm a statement for that database earlier in this session; nothing asked, nothing run (they can run it themselves, or restart the MCP server)".to_string()

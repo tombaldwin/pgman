@@ -130,6 +130,11 @@ pub struct Server {
     /// again: the next question for that name says whether it is the
     /// same one.
     unconfirmed_execute: Mutex<std::collections::HashMap<String, (String, String, u64)>>,
+    /// Held by an `execute` from before its decline checks until its
+    /// answer is recorded: a second call, sent alongside, is asked only
+    /// once the first answer is known, so it carries the retry note or
+    /// meets the decline.
+    pub(crate) execute_turn: tokio::sync::Mutex<()>,
     /// (environment, server, database) → the ref a confirmed dry run read
     /// its patches at, and the commit it resolved to: an apply at the
     /// same ref must find the same commit.
@@ -157,6 +162,7 @@ impl Server {
             declined_execute: Mutex::new(std::collections::HashSet::new()),
             declined_endpoints: Mutex::new(std::collections::HashSet::new()),
             unconfirmed_execute: Mutex::new(std::collections::HashMap::new()),
+            execute_turn: tokio::sync::Mutex::new(()),
             dry_runs: Mutex::new(std::collections::HashMap::new()),
         }
     }

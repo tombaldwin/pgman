@@ -14160,6 +14160,90 @@ fn mcp_execute_counts_shows_and_runs_one_update_once_confirmed() {
     let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }
 
+/// Two `execute` calls sent together are asked one after the other: the
+/// second question goes out only once the first is answered, so after a
+/// wrong answer it carries the warning that it isn't that question.
+#[test]
+fn mcp_execute_asks_calls_sent_together_one_at_a_time() {
+    use std::io::Write;
+    let home = scratch_home("mcp-exec-turn", WRITABLE_PROFILE);
+    let t = it_name("execturn");
+    let _ = on("pgman_test", &format!("DROP TABLE IF EXISTS {t}"));
+    on(
+        "pgman_test",
+        &format!("CREATE TABLE {t} (id int PRIMARY KEY, value text)"),
+    )
+    .unwrap();
+    on(
+        "pgman_test",
+        &format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b')"),
+    )
+    .unwrap();
+    let mut s = ExecSession::start_with(&home, false);
+    let at = |sql: String| serde_json::json!({"environment": "it-dev", "server": "local", "database": "pgman_test", "sql": sql});
+    writeln!(
+        s.stdin,
+        "{}",
+        tool_call(
+            2,
+            "execute",
+            at(format!("UPDATE {t} SET value = 'x' WHERE id = 1"))
+        )
+    )
+    .unwrap();
+    writeln!(
+        s.stdin,
+        "{}",
+        tool_call(
+            3,
+            "execute",
+            at(format!("UPDATE {t} SET value = 'y' WHERE id = 2"))
+        )
+    )
+    .unwrap();
+    let first = s.next();
+    assert_eq!(first["method"], "elicitation/create", "{first}");
+    let unticked = serde_json::json!({"action": "accept", "content": {"run": false}});
+    writeln!(
+        s.stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": first["id"], "result": unticked})
+    )
+    .unwrap();
+    // The first call's reply and the second question, in either order.
+    let (mut second, mut replied) = (None, 0);
+    while second.is_none() || replied == 0 {
+        let frame = s.next();
+        if frame["method"] == "elicitation/create" {
+            second = Some(frame);
+        } else {
+            replied += 1;
+            let (text, is_error) =
+                reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
+            assert!(is_error && text.contains("didn't tick run"), "{text}");
+        }
+    }
+    let second = second.unwrap();
+    let message = second["params"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("WARNING: asked again after a wrong answer, but NOT the question"),
+        "{message}"
+    );
+    writeln!(
+        s.stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": second["id"], "result": {"action": "decline"}})
+    )
+    .unwrap();
+    let frame = s.next();
+    let (text, is_error) = reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
+    assert!(is_error && text.contains("That answer is final"), "{text}");
+    assert_eq!(value_of(&t, 1).as_deref(), Some("a"));
+    assert_eq!(value_of(&t, 2).as_deref(), Some("b"));
+    s.finish();
+    let _ = on("pgman_test", &format!("DROP TABLE {t}"));
+}
+
 /// A protected environment, and a statement safety.toml refuses, are
 /// confirmed by typing the environment's name; a standby is refused
 /// before anything is asked.
