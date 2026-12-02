@@ -12,10 +12,11 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   without the tick, no longer locks that database out for the rest of
   the session. It refuses that one call, and the operator is asked again
   next time. Only a Decline is final, as with `apply_patches`.
-  `execute`'s next question says first whether it is the statement just
-  mis-answered, or warns that it isn't, however the database is named,
-  until that statement is confirmed. Two `execute` calls sent together
-  are asked one after the other.
+  `execute`'s next question for that database, however it is named,
+  says first whether it is the statement just mis-answered, or warns
+  that it isn't and quotes it, until that statement is confirmed or
+  declined. A second `execute` sent while one waits on the operator is
+  refused, to be called again once that one is answered.
 - MCP `apply_patches` no longer tells the agent a wrong name is final.
   A question that gets no answer (a timeout, a client gone) now tells the
   agent that nothing was done or remembered.

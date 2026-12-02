@@ -220,8 +220,8 @@ impl Server {
         }
     }
 
-    /// Whether a statement for `named` went unconfirmed this session:
-    /// asked before planning, by name.
+    /// Whether the operator declined a statement for `named` this
+    /// session: asked before planning, by name.
     pub(crate) fn execute_declined(&self, named: &crate::inventory::execute::Named) -> bool {
         self.declined_execute
             .lock()
