@@ -6,6 +6,13 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP `execute`, `dump` and `restore`: a wrong name typed, or Accept
+  without the tick, no longer locks that database out for the rest of
+  the session. It refuses that one call, and the operator is asked again
+  next time. Only a Decline is final, as with `apply_patches`.
+
 ## [0.5.5] — 2026-11-19
 
 ### Added
