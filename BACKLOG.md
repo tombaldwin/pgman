@@ -32,20 +32,6 @@ window: PLAN.md — an item lives in exactly one of the two.
   let a second unconfirmed Accept on the same database lock it: Tom's
   call. Found by the Fable review (2026-12-02, LOW).
 
-### Dependencies
-
-- **RUSTSEC-2026-0620 keeps cargo-deny red, and so blocks a release**
-  (2026-12-02). curve25519-dalek 4.1.3, through age 0.11's X25519, has a
-  scalar-multiplication bug in its AVX-512 backend. That backend only
-  builds with `--cfg curve25519_dalek_backend="simd"` on nightly, which
-  pgman's builds never set, so pgman isn't affected. The fix (dalek
-  5.1) needs age 0.13, which puts X25519 behind `legacy` and deprecates
-  it for post-quantum keys: clippy `-D warnings` fails on every use in
-  crypt.rs and masked.rs. Tom's call: move encrypted dumps to
-  `age::pq` keys (keeping X25519 decryption for existing dumps and
-  keys), or ignore the advisory in deny.toml with that reason until
-  then.
-
 ### Test suite
 
 - **`mcp_schema_lint_reports_a_table_without_a_primary_key` fails on a

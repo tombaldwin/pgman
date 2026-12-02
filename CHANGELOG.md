@@ -6,6 +6,21 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- Encrypted dumps use post-quantum age keys (`age1pq1…`). `pgman key
+  new` makes one, and a KMS dump wraps one. Dumps made before still open
+  with their classic key (`age1…`) in `keys/`, or through KMS. A dump to
+  a classic key in `encrypt = "age:…"` is refused, saying to make a new
+  key with `pgman key new` and put it there. age 0.13, which pgman now
+  uses, deprecates encrypting to classic keys.
+
+### Security
+
+- age 0.13 brings curve25519-dalek 5.1, clearing RUSTSEC-2026-0620
+  (pgman never built the affected AVX-512 backend). url 2.5.9 clears
+  RUSTSEC-2026-0592.
+
 ### Fixed
 
 - MCP `execute`, `dump` and `restore`: a wrong name typed, or Accept

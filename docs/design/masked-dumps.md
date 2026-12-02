@@ -397,7 +397,7 @@ reverse:
   decryption. Restoring calls `kms:Decrypt` — an IAM decision, a CloudTrail
   line, gone with a leaver's AWS access, and disabling the key makes every
   copy unreadable.
-- `age:age1…` for the rest: the operator's own key (Keychain or Secure
+- `age:age1pq1…` for the rest: the operator's own key (Keychain or Secure
   Enclave). Works offline; no central revocation.
 - `none`, only as an explicit opt-out the operator writes, and never for a
   raw dump of a protected environment. No passphrases.
@@ -727,7 +727,13 @@ What shipped, and where it differs from the plan above:
 
 - `src/crypt.rs` (the setting, the seal, the operator's keys, the
   streams; pure but for the key store and the KMS call), `pgman key
-  new|list`. The stock `age` crate, no default features; X25519 only.
+  new|list`. The stock `age` crate, no default features but
+  `legacy-decrypt`: dumps are encrypted to post-quantum keys
+  (`age::pq`, ML-KEM-768 with X25519) since 0.5.6. Classic X25519 keys
+  (`age1…`), which dumps used before, still open those dumps, from
+  `keys/` or a KMS wrap; age 0.13 deprecates encrypting to them, so an
+  `encrypt = "age:age1…"` setting loads but a dump to it is refused,
+  saying how to make a new key.
 - **The operator's keys are files**, `keys/<name>.txt` in pgman's config
   directory (0600, the directory 0700), in the format `age -d -i` reads,
   not the Keychain or the Secure Enclave: one code path on every

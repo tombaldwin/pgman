@@ -251,7 +251,11 @@ settle it. A schema-only dump has no rows and isn't encrypted.
   alone, the format `age -d -i` reads). `pgman key list` shows them.
   Keep a copy: a dump encrypted to a key you've lost can't be opened.
   Restoring elsewhere takes the key there too, or
-  `PGMAN_AGE_IDENTITY_FILE`.
+  `PGMAN_AGE_IDENTITY_FILE`. Keys are post-quantum (`age1pq1…`, a long
+  line) since 0.5.6. A key made before that (`age1…`, classic X25519)
+  still opens the dumps made with it, but pgman no longer encrypts to
+  one: a dump to it is refused until you make a new key and put it in
+  `encrypt`. Keep the old key in `keys/` for the old dumps.
 - **`none`**: masked copies unencrypted, said on each dump. Never a raw
   copy of a protected environment.
 

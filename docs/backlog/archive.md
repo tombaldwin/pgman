@@ -7,6 +7,14 @@ open items. Newest at the top within each section.
 
 Historical record. Newest at the top within each section.
 
+### 2026-12-02 Encrypted dumps on post-quantum age keys *(see CHANGELOG → Unreleased)*
+
+- RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 through age 0.11) turned
+  cargo-deny red. Tom: move to age 0.13 now rather than ignore it.
+- Dumps are encrypted to `age::pq` keys; classic X25519 keys open old
+  dumps only, and a classic `encrypt` setting is refused at the dump
+  with how to make a new key.
+
 ### 2026-11-17 MCP execute follow-ups *(see CHANGELOG → Unreleased)*
 
 - Named connections: `execute` takes `connection`, resolved as `pgman
