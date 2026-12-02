@@ -692,7 +692,11 @@ pub fn render_show(c: &Copy, present: bool, now: u64, ticket_url: Option<&str>) 
         out.push(format!("expires   {} ({})", when(e), relative(e, now)));
     }
     out.push(match &c.encrypted {
-        Some(to) => format!("encrypted to {to}"),
+        // A post-quantum key is ~2,000 characters: its ends, as elsewhere.
+        Some(to) => match to.strip_prefix("age:") {
+            Some(key) => format!("encrypted to age:{}", crate::crypt::short(key)),
+            None => format!("encrypted to {to}"),
+        },
         None => "not encrypted".to_string(),
     });
     if let Some(rules) = &c.rules {
@@ -2094,5 +2098,11 @@ mod tests {
         );
         let shown = render_show(&copies[1], true, 250, None);
         assert!(shown.contains("not encrypted"), "{shown}");
+        // A post-quantum key is shown by its ends, not its 2,000 characters.
+        let mut pq = dump_event("c-3", 300, "production/ledger", "/tmp/z.pgman-dump");
+        pq.encrypted = Some(format!("age:age1pq1{}wxyz", "q".repeat(1950)));
+        let shown = render_show(&registry(&[pq])[0], true, 350, None);
+        assert!(shown.contains("encrypted to age:age1pq1qq…wxyz"), "{shown}");
+        assert!(shown.len() < 2000, "{}", shown.len());
     }
 }
