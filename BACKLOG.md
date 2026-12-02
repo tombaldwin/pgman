@@ -20,7 +20,10 @@ window: PLAN.md — an item lives in exactly one of the two.
   environments by `*.rds.amazonaws.com` host, so neither its protection
   nor execute's refusal of the connection form for a listed connection
   applies. Static listings are caught. Found by the Fable review
-  (2026-11-17), pre-existing in dump and run too.
+  (2026-11-17), pre-existing in dump and run too. The same key limits
+  execute's decline and its retry warning (2026-12-02): both follow the
+  configured `user@host:port/database`, so the database reached as
+  another user, or by another host spelling, is asked about afresh.
 - **dump and restore's tick defaults to ticked.** Since a wrong answer
   is asked again (2026-12-02), an agent can repeat a dump or restore
   question until the operator presses Decline, and an Accept pressed
@@ -28,6 +31,15 @@ window: PLAN.md — an item lives in exactly one of the two.
   dump and restore's default unticked (one more click on every dump), or
   let a second unconfirmed Accept on the same database lock it: Tom's
   call. Found by the Fable review (2026-12-02, LOW).
+
+### Test suite
+
+- **`mcp_schema_lint_reports_a_table_without_a_primary_key` fails on a
+  test cluster that has been restarted** (2026-12-02): the advisor gave
+  no `ADV` finding at all, neither ADV000 (statistics too young) nor one
+  with numbers, and the test requires one. CI's fresh cluster passes.
+  The assertion, or the advisor's notes, should cover a cluster whose
+  statistics were reset by a restart.
 
 ### Patch files at a git ref — follow-ups (2026-11-16)
 
