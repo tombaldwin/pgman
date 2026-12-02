@@ -14160,11 +14160,11 @@ fn mcp_execute_counts_shows_and_runs_one_update_once_confirmed() {
     let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }
 
-/// Two `execute` calls sent together are asked one after the other: the
-/// second question goes out only once the first is answered, so after a
-/// wrong answer it carries the warning that it isn't that question.
+/// Two `execute` calls sent together: one is asked, the other refused
+/// without asking until that answer is in, so no question goes out
+/// before the answer it should take note of.
 #[test]
-fn mcp_execute_asks_calls_sent_together_one_at_a_time() {
+fn mcp_execute_asks_one_question_at_a_time() {
     use std::io::Write;
     let home = scratch_home("mcp-exec-turn", WRITABLE_PROFILE);
     let t = it_name("execturn");
@@ -14201,43 +14201,40 @@ fn mcp_execute_asks_calls_sent_together_one_at_a_time() {
         )
     )
     .unwrap();
-    let first = s.next();
-    assert_eq!(first["method"], "elicitation/create", "{first}");
-    let unticked = serde_json::json!({"action": "accept", "content": {"run": false}});
-    writeln!(
-        s.stdin,
-        "{}",
-        serde_json::json!({"jsonrpc": "2.0", "id": first["id"], "result": unticked})
-    )
-    .unwrap();
-    // The first call's reply and the second question, in either order.
-    let (mut second, mut replied) = (None, 0);
-    while second.is_none() || replied == 0 {
+    // One question and one refusal, in either order.
+    let (mut question, mut refused) = (None, None);
+    while question.is_none() || refused.is_none() {
         let frame = s.next();
         if frame["method"] == "elicitation/create" {
-            second = Some(frame);
+            assert!(question.is_none(), "a second question: {frame}");
+            question = Some(frame);
         } else {
-            replied += 1;
             let (text, is_error) =
                 reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
-            assert!(is_error && text.contains("didn't tick run"), "{text}");
+            assert!(
+                is_error && text.contains("another execute is waiting"),
+                "{text}"
+            );
+            refused = Some(frame);
         }
     }
-    let second = second.unwrap();
-    let message = second["params"]["message"].as_str().unwrap();
-    assert!(
-        message.starts_with("WARNING: asked again after a wrong answer, but NOT the question"),
-        "{message}"
-    );
+    let question = question.unwrap();
     writeln!(
         s.stdin,
         "{}",
-        serde_json::json!({"jsonrpc": "2.0", "id": second["id"], "result": {"action": "decline"}})
+        serde_json::json!({"jsonrpc": "2.0", "id": question["id"], "result": {"action": "accept", "content": {"run": false}}})
     )
     .unwrap();
     let frame = s.next();
     let (text, is_error) = reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
-    assert!(is_error && text.contains("That answer is final"), "{text}");
+    assert!(is_error && text.contains("didn't tick run"), "{text}");
+    // Once answered, the next call is asked.
+    let (_, is_error, asked) = s.call(
+        4,
+        at(format!("UPDATE {t} SET value = 'y' WHERE id = 2")),
+        serde_json::json!({"action": "decline"}),
+    );
+    assert!(asked.is_some() && is_error);
     assert_eq!(value_of(&t, 1).as_deref(), Some("a"));
     assert_eq!(value_of(&t, 2).as_deref(), Some("b"));
     s.finish();

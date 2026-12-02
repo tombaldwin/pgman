@@ -466,8 +466,15 @@ impl Server {
                     .ok_or("expect_rows must be a non-negative integer")?,
             ),
         };
-        // One execute at a time, from the decline checks to the answer.
-        let _turn = self.execute_turn.lock().await;
+        // One execute question at a time, from the decline checks to the
+        // answer. A second call is refused, not queued: waiting would
+        // spend its own time budget and could cut its question off.
+        let Ok(turn) = self.execute_turn.try_lock() else {
+            return Err(
+                "another execute is waiting on the operator's answer; nothing asked, nothing run: call again once it is answered"
+                    .to_string(),
+            );
+        };
         if self.execute_declined(&named) {
             return Err(
                 "the operator didn't confirm a statement for that database earlier in this session; nothing asked, nothing run (they can run it themselves, or restart the MCP server)".to_string()
@@ -525,6 +532,7 @@ impl Server {
             ));
         }
         self.forget_unconfirmed_execute(&name, &plan.endpoint, Some(&this));
+        drop(turn);
         let how = if plan.typed_reason().is_some() {
             "typed the name"
         } else {

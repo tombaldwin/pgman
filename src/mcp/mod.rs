@@ -131,9 +131,9 @@ pub struct Server {
     /// same one.
     unconfirmed_execute: Mutex<std::collections::HashMap<String, (String, String, u64)>>,
     /// Held by an `execute` from before its decline checks until its
-    /// answer is recorded: a second call, sent alongside, is asked only
-    /// once the first answer is known, so it carries the retry note or
-    /// meets the decline.
+    /// answer is recorded: a second call sent meanwhile is refused, so
+    /// none is asked before the answer it should carry a note of, or
+    /// meet the decline of, is known.
     pub(crate) execute_turn: tokio::sync::Mutex<()>,
     /// (environment, server, database) → the ref a confirmed dry run read
     /// its patches at, and the commit it resolved to: an apply at the
