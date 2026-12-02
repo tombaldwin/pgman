@@ -513,9 +513,15 @@ impl Server {
             .elicit(&message, dump_schema(gate.reason, offer, typed.as_deref()))
             .await?;
         if let Err(why) = accepted(&answer, typed.as_deref(), "dump") {
-            self.remember_decline("dump", &server, &resolved.database);
+            // Only a Decline is remembered; a wrong name came with Accept.
+            if super::tools::refused_outright(&answer) {
+                self.remember_decline("dump", &server, &resolved.database);
+                return Err(format!(
+                    "nothing dumped: {why}. That answer is final: don't call dump for {target} again unless the operator asks"
+                ));
+            }
             return Err(format!(
-                "nothing dumped: {why}. That answer is final: don't call dump for {target} again unless the operator asks"
+                "nothing dumped: {why}. Call dump again only if the operator asks to retry"
             ));
         }
         // The operator's reason, never the agent's.
@@ -657,9 +663,14 @@ impl Server {
                 .elicit(&message, schema(typed.as_deref(), "restore", "Restore it"))
                 .await?;
             if let Err(why) = accepted(&answer, typed.as_deref(), "restore") {
-                self.remember_decline("restore", ready.server(), &database);
+                if super::tools::refused_outright(&answer) {
+                    self.remember_decline("restore", ready.server(), &database);
+                    return Err(format!(
+                        "nothing changed: {why}. That answer is final: don't call restore into {database} again unless the operator asks"
+                    ));
+                }
                 return Err(format!(
-                    "nothing changed: {why}. That answer is final: don't call restore into {database} again unless the operator asks"
+                    "nothing changed: {why}. Call restore again only if the operator asks to retry"
                 ));
             }
             tracing::info!(target: "pgman::mcp", database = %database, "restore confirmed");

@@ -10972,8 +10972,20 @@ fn mcp_dump_and_restore_run_only_once_the_operator_confirms() {
         is_error && text.contains("doesn't match"),
         "a tick doesn't answer a typed name: {text}"
     );
+    // A wrong name came with Accept: asked again, and a decline is final.
+    assert!(
+        text.contains("only if the operator asks to retry"),
+        "{text}"
+    );
+    let (text, is_error, _, _) = asked(
+        51,
+        "restore",
+        serde_json::json!({"file": "copy.dump", "target": url("pgman_test"), "as": copy, "clean": true}),
+        serde_json::json!({"action": "decline"}),
+    );
+    assert!(is_error && text.contains("That answer is final"), "{text}");
 
-    // Refused without asking: the decline above, a path out, a protected target.
+    // Refused without asking: the declines above, a path out, a protected target.
     let mut refused = |id: u64, tool: &str, args: serde_json::Value| {
         writeln!(stdin, "{}", tool_call(id, tool, args)).unwrap();
         let frame = next();
@@ -12458,6 +12470,15 @@ fn an_agent_gets_masked_copies_and_never_a_raw_protected_one() {
     );
     let list = std::fs::read_to_string(&confirmed_list).unwrap();
     assert!(!list.contains(&changed), "{list}");
+    // That wrong answer came with Accept, so the operator is asked again;
+    // a decline then is final.
+    assert!(t.contains("only if the operator asks to retry"), "{t}");
+    let decline = Some(serde_json::json!({"action": "decline"}));
+    let (t, err, message) = call(14, "dump", masked.clone(), decline);
+    assert!(!message.is_empty(), "asked again: {t}");
+    assert!(err && t.contains("That answer is final"), "{t}");
+    let (t, err, message) = call(15, "dump", masked.clone(), None);
+    assert!(message.is_empty() && err, "a decline is final: {t}");
     drop(stdin);
     let _ = child.wait();
     for db in [
