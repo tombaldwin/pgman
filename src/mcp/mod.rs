@@ -298,7 +298,11 @@ impl Server {
             }
             Err(why) => tracing::warn!(target: "pgman::mcp", id = %id, "no answer: {why}"),
         }
-        answer
+        // No answer is neither a confirmation nor a decline: the agent
+        // is told so, as it is after a wrong one.
+        answer.map_err(|why| {
+            format!("{why}: nothing done, nothing remembered; call again only if the operator asks")
+        })
     }
 
     /// A response frame from the client: hand it to the request waiting

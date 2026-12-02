@@ -273,7 +273,10 @@ async fn an_elicitation_goes_out_and_its_answer_comes_back() {
         .expect("a closed stream ends the wait")
         .unwrap()
         .unwrap_err();
-    assert_eq!(err, "the client went away");
+    assert_eq!(
+        err,
+        "the client went away: nothing done, nothing remembered; call again only if the operator asks"
+    );
     serving.await.unwrap();
 }
 
