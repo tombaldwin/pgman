@@ -240,6 +240,13 @@ pub fn gate(policy: &Policy, kind: Kind, via: Via, name: &str) -> Result<Gate, S
         }
         _ => {}
     }
+    // A classic key is refused here, before any prompt or connection,
+    // not when the dump would encrypt to it.
+    if let (Some(crate::crypt::Encrypt::Classic(r)), false) =
+        (&policy.encrypt, kind == Kind::Schema)
+    {
+        return Err(crate::crypt::classic_refusal(r));
+    }
     // A protected environment's rows are encrypted, to what its operator
     // says; `none` is an opt-out for masked copies only.
     if policy.protected && kind != Kind::Schema {
@@ -365,6 +372,26 @@ mod tests {
 
     fn unmasked(unattended: bool) -> EnvSettings {
         settings(Some(DumpMode::Unmasked), unattended)
+    }
+
+    /// A classic age key is refused at the gate, before anything is
+    /// asked or connected, for any dump that would be encrypted.
+    #[test]
+    fn a_classic_key_is_refused_before_anything_is_asked() {
+        let classic = EnvSettings {
+            encrypt: Some(format!("age:age1{}", "q".repeat(58))),
+            ..settings(Some(DumpMode::Unmasked), true)
+        };
+        for protected in [true, false] {
+            let p = effective(protected, Some(&classic), None).unwrap();
+            for kind in [Kind::Masked, Kind::Raw] {
+                let e = gate(&p, kind, Via::Terminal, "production")
+                    .map(|_| ())
+                    .unwrap_err();
+                assert!(e.contains("classic X25519"), "{e}");
+            }
+            assert!(gate(&p, Kind::Schema, Via::Terminal, "production").is_ok());
+        }
     }
 
     #[test]
