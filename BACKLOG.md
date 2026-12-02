@@ -21,6 +21,13 @@ window: PLAN.md — an item lives in exactly one of the two.
   nor execute's refusal of the connection form for a listed connection
   applies. Static listings are caught. Found by the Fable review
   (2026-11-17), pre-existing in dump and run too.
+- **dump and restore's tick defaults to ticked.** Since a wrong answer
+  is asked again (2026-12-02), an agent can repeat a dump or restore
+  question until the operator presses Decline, and an Accept pressed
+  from fatigue runs it. execute's tick defaults to unticked. Either make
+  dump and restore's default unticked (one more click on every dump), or
+  let a second unconfirmed Accept on the same database lock it: Tom's
+  call. Found by the Fable review (2026-12-02, LOW).
 
 ### Patch files at a git ref — follow-ups (2026-11-16)
 
