@@ -60,10 +60,9 @@ pub fn classic_refusal(r: &str) -> String {
     format!(
         "encrypt = \"age:{}\" is a classic X25519 key, which a future quantum computer could \
          break: pgman encrypts new dumps only to post-quantum keys. Make one with `pgman key new \
-         NAME` and put its age1pq1… public key in encrypt; keep the old key in {} to open the \
-         dumps already made with it",
-        short(r),
-        keys_dir().display()
+         NAME` and put its age1pq1… public key in encrypt; keep the old key in pgman's keys/ \
+         directory (`pgman key list` shows them) to open the dumps already made with it",
+        short(r)
     )
 }
 
