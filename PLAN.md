@@ -80,8 +80,12 @@ final; a wrong name or an untick refuses that call. Four Fable reviews
 followed (no HIGH): `execute`'s next question for that database says
 whether it is the statement mis-answered (quoting it if not), one
 `execute` question at a time (a second is refused), and an unanswered
-question tells the agent nothing was remembered. Waiting on Tom's go
-for 0.5.6.
+question tells the agent nothing was remembered. Then RUSTSEC-2026-0620
+turned cargo-deny red; Tom chose to move rather than ignore it: age
+0.13, dumps encrypted to post-quantum keys, classic keys opening old
+dumps only and refused as a dump's key (a Fable review: one MEDIUM, the
+CloudWatch batch size, and LOWs, all fixed). Waiting on Tom's go for
+0.5.6.
 
 **v0.5.5 (2026-11-19):** MCP `execute`, one INSERT, UPDATE
 or DELETE confirmed by the operator, asked for by the client lead after
