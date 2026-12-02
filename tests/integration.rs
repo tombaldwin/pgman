@@ -6178,6 +6178,10 @@ fn mcp_apply_patches_asks_the_operator_and_applies_on_the_typed_name() {
         "{message}"
     );
     assert!(is_error && text.contains("doesn't match it-prod"), "{text}");
+    assert!(
+        text.contains("only if the operator asks to retry"),
+        "{text}"
+    );
     assert!(!table_has_id(&home, &vt, 2), "a wrong name applies nothing");
 
     let (text, is_error, _) = call(
@@ -6566,6 +6570,10 @@ fn mcp_apply_patches_lets_the_operator_lift_safety_for_one_run() {
         "{message}"
     );
     assert!(is_error && text.contains("doesn't match it-dev"), "{text}");
+    assert!(
+        text.contains("only if the operator asks to retry"),
+        "{text}"
+    );
     assert!(!table_has_id(&home, &vt, 2));
 
     let (text, is_error, _) = call(

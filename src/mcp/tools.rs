@@ -410,13 +410,16 @@ impl Server {
             }
         }
         let answer = self.elicit(&message, schema).await?;
-        if refused_outright(&answer) {
-            self.remember_decline(&environment, &server, &database);
-        }
         if let Err(why) = confirmed(&plan, &answer) {
             tracing::info!(target: "pgman::mcp", environment = %environment, server = %server, database = %database, "apply_patches not confirmed: {why}");
+            if refused_outright(&answer) {
+                self.remember_decline(&environment, &server, &database);
+                return Err(format!(
+                    "nothing applied: {why}. That answer is final: don't call apply_patches again unless the operator asks"
+                ));
+            }
             return Err(format!(
-                "nothing applied: {why}. That answer is final: don't call apply_patches again unless the operator asks"
+                "nothing applied: {why}. Call apply_patches again only if the operator asks to retry"
             ));
         }
         tracing::info!(target: "pgman::mcp", environment = %environment, server = %server, database = %database, patches = plan.patches.len(), mode = mode.name(), git_ref = plan.source.git_ref().unwrap_or("-"), commit = plan.source.sha().unwrap_or("working tree"), "apply_patches confirmed");
