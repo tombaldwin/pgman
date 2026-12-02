@@ -12690,6 +12690,7 @@ fn encrypted_dumps_round_trip_and_refuse_without_their_key() {
     // A classic X25519 key, as dumps were encrypted to before 0.5.6:
     // environments.toml still loads, a dump to it is refused, nothing is
     // written, and the refusal says how to make a post-quantum key.
+    // Random bytes, as crypt::tests::classic makes one.
     let classic = {
         use std::hash::{BuildHasher, Hasher};
         let mut bytes = Vec::new();

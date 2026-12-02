@@ -45,10 +45,13 @@ pub enum Encrypt {
 }
 
 /// Whether `r` has a classic X25519 recipient's shape: `age1` and 58
-/// lowercase Bech32 characters. age no longer parses one without its
-/// deprecated encryption API, and pgman never encrypts to one. Pure.
+/// Bech32 characters, either case. Shape only, its checksum unchecked:
+/// age no longer parses one without its deprecated encryption API, and
+/// it decides only which refusal a dump gets, since pgman never encrypts
+/// to one. Pure.
 fn classic_recipient(r: &str) -> bool {
     const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let r = r.to_ascii_lowercase();
     r.len() == 62 && r.starts_with("age1") && r[4..].chars().all(|c| BECH32.contains(c))
 }
 
@@ -559,6 +562,7 @@ mod tests {
 
     /// A classic X25519 identity, as dumps before 0.5.6 were encrypted
     /// to: random bytes, made here, since age no longer generates one.
+    /// tests/integration.rs makes one the same way, for a whole dump.
     fn classic() -> age::x25519::Identity {
         use std::hash::{BuildHasher, Hasher};
         let mut bytes = Vec::with_capacity(32);
@@ -582,6 +586,7 @@ mod tests {
         // to it is refused, saying how to make a post-quantum one.
         let old = classic().to_public().to_string();
         assert!(classic_recipient(&old) && !classic_recipient(&r));
+        assert!(classic_recipient(&old.to_ascii_uppercase()));
         assert_eq!(
             parse(&format!("age:{old}")),
             Ok(Encrypt::Classic(old.clone()))
