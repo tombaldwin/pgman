@@ -709,3 +709,28 @@ fn the_confirmation_names_the_ref_its_commit_and_the_sources_warnings() {
         "{message}"
     );
 }
+
+/// execute's record of a mis-answered question is one per database: a
+/// decline on another database leaves it, a confirmation of another
+/// statement leaves it, and only that statement confirmed (whatever its
+/// rows) or a decline on that database forgets it.
+#[test]
+fn a_mis_answered_execute_is_remembered_per_database() {
+    let s = server();
+    let (billing, ledger) = (
+        "postgres://app@db1:5432/billing",
+        "postgres://app@db1:5432/ledger",
+    );
+    s.record_unconfirmed_execute(billing, ("UPDATE a SET x = 1".into(), 1));
+    s.record_unconfirmed_execute(ledger, ("UPDATE b SET y = 2".into(), 1));
+    s.forget_unconfirmed_execute(ledger, None);
+    assert_eq!(s.unconfirmed_execute(ledger), None);
+    assert_eq!(
+        s.unconfirmed_execute(billing),
+        Some(("UPDATE a SET x = 1".into(), 1))
+    );
+    s.forget_unconfirmed_execute(billing, Some("UPDATE a SET x = 2"));
+    assert!(s.unconfirmed_execute(billing).is_some());
+    s.forget_unconfirmed_execute(billing, Some("UPDATE a SET x = 1"));
+    assert_eq!(s.unconfirmed_execute(billing), None);
+}

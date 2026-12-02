@@ -124,12 +124,11 @@ pub struct Server {
     /// The endpoints of those: the same database named another way is
     /// the same answer.
     declined_endpoints: Mutex<std::collections::HashSet<String>>,
-    /// The name a statement takes confirmed by (`ExecPlan::confirm_name`)
-    /// → the endpoint, statement and rows of the question last answered
-    /// Accept but unconfirmed (a wrong name, no tick), which is asked
-    /// again: the next question for that name says whether it is the
-    /// same one.
-    unconfirmed_execute: Mutex<std::collections::HashMap<String, (String, String, u64)>>,
+    /// A database's endpoint → the statement and rows of the question
+    /// last answered Accept but unconfirmed for it (a wrong name, no
+    /// tick), which is asked again: the next question for that database
+    /// says whether it is the same one.
+    unconfirmed_execute: Mutex<std::collections::HashMap<String, (String, u64)>>,
     /// Held by an `execute` from before its decline checks until its
     /// answer is recorded: a second call sent meanwhile is refused, so
     /// none is asked before the answer it should carry a note of, or
@@ -196,37 +195,28 @@ impl Server {
         }
     }
 
-    /// The question last answered Accept but unconfirmed for `name`, or
-    /// for the same database named another way (`endpoint`).
-    pub(crate) fn unconfirmed_execute(
-        &self,
-        name: &str,
-        endpoint: &str,
-    ) -> Option<(String, String, u64)> {
-        let u = self.unconfirmed_execute.lock().ok()?;
-        u.get(name)
-            .or_else(|| u.values().find(|q| q.0 == endpoint))
-            .cloned()
+    /// The question last answered Accept but unconfirmed for the
+    /// database at `endpoint`.
+    pub(crate) fn unconfirmed_execute(&self, endpoint: &str) -> Option<(String, u64)> {
+        self.unconfirmed_execute.lock().ok()?.get(endpoint).cloned()
     }
 
-    /// Records the question answered Accept but unconfirmed for `name`.
-    pub(crate) fn record_unconfirmed_execute(&self, name: &str, q: (String, String, u64)) {
+    /// Records the question answered Accept but unconfirmed for the
+    /// database at `endpoint`, in place of any before it.
+    pub(crate) fn record_unconfirmed_execute(&self, endpoint: &str, q: (String, u64)) {
         if let Ok(mut u) = self.unconfirmed_execute.lock() {
-            u.insert(name.to_string(), q);
+            u.insert(endpoint.to_string(), q);
         }
     }
 
-    /// Forgets what is recorded for `name` or `endpoint`; with `only`,
-    /// just a record of that question, so confirming another one leaves
-    /// the warning on the one mis-answered.
-    pub(crate) fn forget_unconfirmed_execute(
-        &self,
-        name: &str,
-        endpoint: &str,
-        only: Option<&(String, String, u64)>,
-    ) {
+    /// Forgets the record for `endpoint`: with `statement`, only if it is
+    /// of that statement (confirmed, whatever its rows now), so
+    /// confirming another leaves the warning on the one mis-answered.
+    pub(crate) fn forget_unconfirmed_execute(&self, endpoint: &str, statement: Option<&str>) {
         if let Ok(mut u) = self.unconfirmed_execute.lock() {
-            u.retain(|k, q| !((k == name || q.0 == endpoint) && only.is_none_or(|o| o == q)));
+            if statement.is_none_or(|s| u.get(endpoint).is_some_and(|q| q.0 == s)) {
+                u.remove(endpoint);
+            }
         }
     }
 
