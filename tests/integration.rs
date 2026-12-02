@@ -12395,7 +12395,7 @@ fn an_agent_gets_masked_copies_and_never_a_raw_protected_one() {
             let empty = gz.finish().unwrap();
             let f = std::fs::File::create(&data).unwrap();
             if sealed {
-                let to: age::x25519::Recipient = key.strip_prefix("age:").unwrap().parse().unwrap();
+                let to: age::pq::Recipient = key.strip_prefix("age:").unwrap().parse().unwrap();
                 let mut s = pgman::crypt::Sink::new(f, Some(&to)).unwrap();
                 s.write_all(&empty).unwrap();
                 s.finish().unwrap();
@@ -12686,6 +12686,56 @@ fn encrypted_dumps_round_trip_and_refuse_without_their_key() {
     assert!(
         !r.status.success() && err.contains("disagrees with the manifest"),
         "{err}"
+    );
+    // A classic X25519 key, as dumps were encrypted to before 0.5.6:
+    // environments.toml still loads, a dump to it is refused, nothing is
+    // written, and the refusal says how to make a post-quantum key.
+    let classic = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut bytes = Vec::new();
+        while bytes.len() < 32 {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_usize(bytes.len());
+            bytes.extend_from_slice(&h.finish().to_le_bytes());
+        }
+        let hrp = bech32::Hrp::parse("AGE-SECRET-KEY-").unwrap();
+        bech32::encode_upper::<bech32::Bech32>(hrp, &bytes[..32]).unwrap()
+    };
+    let classic_public = {
+        let dir = home.join(".config/pgman/keys");
+        std::fs::write(dir.join("old.txt"), format!("{classic}\n")).unwrap();
+        let o = pgman_in(&home, &out, &["key", "list"]);
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        let line = said
+            .lines()
+            .find(|l| l.starts_with("old "))
+            .unwrap_or_else(|| panic!("{said}"));
+        assert!(line.contains("classic: opens old dumps only"), "{line}");
+        line.split_whitespace().nth(1).unwrap().to_string()
+    };
+    std::fs::write(
+        home.join(".config/pgman/environments.toml"),
+        format!(
+            "[[environments]]\nname = \"production\"\ndump = \"unmasked\"\nunattended = true\n\
+             encrypt = \"age:{classic_public}\"\nsource = {{ kind = \"static\", connections = [\"prod-src\"] }}\n"
+        ),
+    )
+    .unwrap();
+    let before = std::fs::read_dir(&out).unwrap().count();
+    let r = pgman_in(
+        &home,
+        &out,
+        &["dump", "production", ".", "--masked", "--reason", "APP-101"],
+    );
+    let err = String::from_utf8_lossy(&r.stderr).into_owned();
+    assert!(
+        !r.status.success() && err.contains("classic X25519") && err.contains("pgman key new"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&out).unwrap().count(),
+        before,
+        "nothing written"
     );
     for db in [
         src.clone(),

@@ -3,9 +3,10 @@
 //! 5.
 //!
 //! Every file of a dump but its plain header is encrypted with the stock
-//! `age` crate to one X25519 recipient:
+//! `age` crate to one post-quantum recipient (`age::pq`, ML-KEM-768 with
+//! X25519):
 //!
-//! - `age:age1…` — the operator's own key, made by `pgman key new` and
+//! - `age:age1pq1…` — the operator's own key, made by `pgman key new` and
 //!   kept in pgman's config directory (`keys/`, 0600). Restoring needs the
 //!   matching identity there, or in `PGMAN_AGE_IDENTITY_FILE`.
 //! - `kms:<key>` — a fresh identity for each dump, wrapped by AWS KMS with
@@ -13,6 +14,13 @@
 //!   the header. Restoring is a `kms:Decrypt`: an IAM decision and a
 //!   CloudTrail line, gone with a leaver's access.
 //! - `none` — the operator's explicit opt-out.
+//!
+//! Dumps made before 0.5.6 were encrypted to classic X25519 keys
+//! (`age1…`), which a quantum computer could one day break; age 0.13
+//! deprecates encrypting to them. pgman still opens those dumps, with the
+//! old key in `keys/` or a KMS-wrapped one, but encrypts a new dump only
+//! to a post-quantum key: `encrypt = "age:age1…"` with a classic key is
+//! refused at the dump, saying how to make a new one.
 //!
 //! The encryption key is never the masking key, nor derived from it.
 //! Secrets never reach `tracing` or an error message.
@@ -27,24 +35,54 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Encrypt {
     None,
-    /// An age recipient, `age1…`.
+    /// A post-quantum age recipient, `age1pq1…`.
     Age(String),
+    /// A classic X25519 recipient, `age1…`: accepted so environments.toml
+    /// still loads, refused when a dump would encrypt to it.
+    Classic(String),
     /// A KMS key: an id, an `alias/…`, or an ARN.
     Kms(String),
 }
 
-/// `none`, `age:age1…` or `kms:<key>`, checked. Pure.
+/// Whether `r` has a classic X25519 recipient's shape: `age1` and 58
+/// lowercase Bech32 characters. age no longer parses one without its
+/// deprecated encryption API, and pgman never encrypts to one. Pure.
+fn classic_recipient(r: &str) -> bool {
+    const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    r.len() == 62 && r.starts_with("age1") && r[4..].chars().all(|c| BECH32.contains(c))
+}
+
+/// Why a dump isn't encrypted to a classic key, and what to do. Pure.
+pub fn classic_refusal(r: &str) -> String {
+    format!(
+        "encrypt = \"age:{}\" is a classic X25519 key, which a future quantum computer could \
+         break: pgman encrypts new dumps only to post-quantum keys. Make one with `pgman key new \
+         NAME` and put its age1pq1… public key in encrypt; keep the old key in {} to open the \
+         dumps already made with it",
+        short(r),
+        keys_dir().display()
+    )
+}
+
+/// `none`, `age:age1pq1…` (or a classic `age:age1…`, refused at the dump)
+/// or `kms:<key>`, checked. Pure.
 pub fn parse(s: &str) -> Result<Encrypt, String> {
     let s = s.trim();
     if s == "none" {
         return Ok(Encrypt::None);
     }
     if let Some(r) = s.strip_prefix("age:") {
+        if classic_recipient(r) {
+            return Ok(Encrypt::Classic(r.to_string()));
+        }
         return r
-            .parse::<age::x25519::Recipient>()
+            .parse::<age::pq::Recipient>()
             .map(|_| Encrypt::Age(r.to_string()))
             .map_err(|_| {
-                format!("encrypt {s:?}: not an age public key (age1…); `pgman key new` makes one")
+                format!(
+                    "encrypt {:?}: not an age public key (age1pq1…); `pgman key new` makes one",
+                    short(s)
+                )
             });
     }
     if let Some(k) = s.strip_prefix("kms:") {
@@ -95,12 +133,48 @@ impl Seal {
     }
 }
 
-/// `age1abcd…wxyz`. Pure.
+/// `age1pq1ab…wxyz`. Pure.
 pub fn short(recipient: &str) -> String {
-    if recipient.len() <= 16 {
+    let chars: Vec<char> = recipient.chars().collect();
+    if chars.len() <= 16 {
         return recipient.to_string();
     }
-    format!("{}…{}", &recipient[..9], &recipient[recipient.len() - 4..])
+    let head: String = chars[..9].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// A key that opens a dump: post-quantum, or a classic X25519 one kept to
+/// open dumps made before 0.5.6.
+#[derive(Clone)]
+pub enum Key {
+    Pq(age::pq::Identity),
+    Classic(age::x25519::Identity),
+}
+
+impl Key {
+    /// One line of an identity file, or a KMS-unwrapped key: either kind.
+    fn parse(line: &str) -> Option<Key> {
+        line.parse::<age::pq::Identity>()
+            .map(Key::Pq)
+            .or_else(|_| line.parse::<age::x25519::Identity>().map(Key::Classic))
+            .ok()
+    }
+
+    /// The public key a file this opens was encrypted to.
+    pub fn recipient(&self) -> String {
+        match self {
+            Key::Pq(id) => id.to_public().to_string(),
+            Key::Classic(id) => id.to_public().to_string(),
+        }
+    }
+
+    fn identity(&self) -> &dyn age::Identity {
+        match self {
+            Key::Pq(id) => id,
+            Key::Classic(id) => id,
+        }
+    }
 }
 
 /// Runs `aws` with arguments and stdin; stdout back. [`crate::aws_cli`]'s
@@ -171,14 +245,15 @@ pub fn seal(
     scope: &crate::aws_cli::AwsScope,
     context: &BTreeMap<String, String>,
     aws: AwsRun,
-) -> Result<Option<(Seal, age::x25519::Recipient)>, String> {
+) -> Result<Option<(Seal, age::pq::Recipient)>, String> {
     use base64::Engine;
     match enc {
         Encrypt::None => Ok(None),
+        Encrypt::Classic(r) => Err(classic_refusal(r)),
         Encrypt::Age(r) => {
             let to = r
-                .parse::<age::x25519::Recipient>()
-                .map_err(|_| format!("encrypt: {r:?} is not an age public key"))?;
+                .parse::<age::pq::Recipient>()
+                .map_err(|_| format!("encrypt: {:?} is not an age public key", short(r)))?;
             Ok(Some((
                 Seal {
                     kind: "age".into(),
@@ -192,7 +267,7 @@ pub fn seal(
         }
         Encrypt::Kms(key) => {
             scope.validate()?;
-            let identity = age::x25519::Identity::generate();
+            let identity = age::pq::Identity::generate();
             let to = identity.to_public();
             let secret = identity.to_string();
             let out = aws(
@@ -226,7 +301,7 @@ pub fn open(
     scope: &crate::aws_cli::AwsScope,
     context: &BTreeMap<String, String>,
     aws: AwsRun,
-) -> Result<age::x25519::Identity, String> {
+) -> Result<Key, String> {
     use base64::Engine;
     let identity = match seal.kind.as_str() {
         "age" => return find_identity(&seal.recipient),
@@ -260,9 +335,7 @@ pub fn open(
                 .map_err(|_| "KMS returned a key pgman can't read".to_string())?;
             let text = String::from_utf8(plain)
                 .map_err(|_| "KMS returned a key pgman can't read".to_string())?;
-            text.trim()
-                .parse::<age::x25519::Identity>()
-                .map_err(|_| "KMS returned a key pgman can't read".to_string())?
+            Key::parse(text.trim()).ok_or("KMS returned a key pgman can't read")?
         }
         other => {
             return Err(format!(
@@ -270,7 +343,7 @@ pub fn open(
             ))
         }
     };
-    if identity.to_public().to_string() != seal.recipient {
+    if identity.recipient() != seal.recipient {
         return Err("the key KMS returned doesn't open this dump".into());
     }
     Ok(identity)
@@ -293,7 +366,7 @@ pub fn new_key(name: &str) -> Result<(PathBuf, String), String> {
     let dir = keys_dir();
     crate::util::ensure_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("{name}.txt"));
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let public = identity.to_public().to_string();
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
@@ -315,19 +388,19 @@ pub fn new_key(name: &str) -> Result<(PathBuf, String), String> {
     Ok((path, public))
 }
 
-/// The identities in an age identity file's text: one per line, `#`
-/// comments and blank lines skipped. Pure.
-fn identities_in(text: &str) -> Vec<age::x25519::Identity> {
+/// The identities in an age identity file's text, of either kind: one
+/// per line, `#` comments and blank lines skipped. Pure.
+fn identities_in(text: &str) -> Vec<Key> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| l.parse().ok())
+        .filter_map(Key::parse)
         .collect()
 }
 
 /// The operator's identity for `recipient`: from `PGMAN_AGE_IDENTITY_FILE`,
 /// then each file in [`keys_dir`].
-pub fn find_identity(recipient: &str) -> Result<age::x25519::Identity, String> {
+pub fn find_identity(recipient: &str) -> Result<Key, String> {
     let mut files: Vec<PathBuf> = std::env::var_os("PGMAN_AGE_IDENTITY_FILE")
         .map(PathBuf::from)
         .into_iter()
@@ -343,7 +416,7 @@ pub fn find_identity(recipient: &str) -> Result<age::x25519::Identity, String> {
         };
         if let Some(id) = identities_in(&text)
             .into_iter()
-            .find(|id| id.to_public().to_string() == recipient)
+            .find(|id| id.recipient() == recipient)
         {
             return Ok(id);
         }
@@ -364,7 +437,7 @@ pub enum Sink {
 
 impl Sink {
     /// Write to `file`, encrypted to `to` when given.
-    pub fn new(file: std::fs::File, to: Option<&age::x25519::Recipient>) -> std::io::Result<Sink> {
+    pub fn new(file: std::fs::File, to: Option<&age::pq::Recipient>) -> std::io::Result<Sink> {
         let w = std::io::BufWriter::new(file);
         let Some(to) = to else {
             return Ok(Sink::Plain(w));
@@ -402,7 +475,7 @@ impl Write for Sink {
 /// Read `file`, decrypted with `key` when given.
 pub fn source<'a, R: Read + Send + 'a>(
     file: R,
-    key: Option<&age::x25519::Identity>,
+    key: Option<&Key>,
 ) -> std::io::Result<Box<dyn Read + Send + 'a>> {
     let r = std::io::BufReader::new(file);
     let Some(key) = key else {
@@ -410,13 +483,13 @@ pub fn source<'a, R: Read + Send + 'a>(
     };
     let dec = age::Decryptor::new(r).map_err(std::io::Error::other)?;
     let read = dec
-        .decrypt(std::iter::once(key as &dyn age::Identity))
+        .decrypt(std::iter::once(key.identity()))
         .map_err(std::io::Error::other)?;
     Ok(Box::new(read))
 }
 
 /// The whole of `path`, decrypted with `key` when given.
-pub fn read_all(path: &Path, key: Option<&age::x25519::Identity>) -> Result<Vec<u8>, String> {
+pub fn read_all(path: &Path, key: Option<&Key>) -> Result<Vec<u8>, String> {
     let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut out = Vec::new();
     source(f, key)
@@ -460,7 +533,11 @@ pub fn key_cli(args: &[String]) -> Result<String, String> {
                     };
                     for id in identities_in(&text) {
                         let name = p.file_stem().and_then(|n| n.to_str()).unwrap_or("?");
-                        out.push(format!("{name:<16} {}", id.to_public()));
+                        let classic = match id {
+                            Key::Pq(_) => "",
+                            Key::Classic(_) => "  (classic: opens old dumps only)",
+                        };
+                        out.push(format!("{name:<16} {}{classic}", id.recipient()));
                     }
                 }
             }
@@ -480,11 +557,47 @@ pub fn key_cli(args: &[String]) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// A classic X25519 identity, as dumps before 0.5.6 were encrypted
+    /// to: random bytes, made here, since age no longer generates one.
+    fn classic() -> age::x25519::Identity {
+        use std::hash::{BuildHasher, Hasher};
+        let mut bytes = Vec::with_capacity(32);
+        while bytes.len() < 32 {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_usize(bytes.len());
+            bytes.extend_from_slice(&h.finish().to_le_bytes());
+        }
+        let hrp = bech32::Hrp::parse("AGE-SECRET-KEY-").unwrap();
+        bech32::encode_upper::<bech32::Bech32>(hrp, &bytes[..32])
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     #[test]
     fn encrypt_settings_parse_and_refuse_what_isnt_a_key() {
-        let id = age::x25519::Identity::generate();
-        let r = id.to_public().to_string();
+        let r = age::pq::Identity::generate().to_public().to_string();
         assert_eq!(parse(&format!("age:{r}")), Ok(Encrypt::Age(r.clone())));
+        // A classic key still loads, so environments.toml does; a dump
+        // to it is refused, saying how to make a post-quantum one.
+        let old = classic().to_public().to_string();
+        assert!(classic_recipient(&old) && !classic_recipient(&r));
+        assert_eq!(
+            parse(&format!("age:{old}")),
+            Ok(Encrypt::Classic(old.clone()))
+        );
+        let e = seal(
+            &Encrypt::Classic(old.clone()),
+            &crate::aws_cli::AwsScope::default(),
+            &ctx(),
+            &|_, _| panic!("aws must not run"),
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            e.contains("classic X25519") && e.contains("pgman key new") && e.contains("age1pq1"),
+            "{e}"
+        );
         assert_eq!(parse("none"), Ok(Encrypt::None));
         assert_eq!(
             parse("kms:alias/pgman-dumps"),
@@ -493,6 +606,7 @@ mod tests {
         assert!(parse("kms:arn:aws:kms:eu-west-2:123456789012:key/abcd-1234").is_ok());
         for bad in [
             "age:age1nope",
+            "age:age1pq1nope",
             "kms:--debug",
             "kms:",
             "aes:x",
@@ -508,18 +622,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pgman-crypt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let id = age::x25519::Identity::generate();
+        let pq = age::pq::Identity::generate();
+        let to = pq.to_public();
+        let id = Key::Pq(pq);
         let path = dir.join("f");
-        let mut s =
-            Sink::new(std::fs::File::create(&path).unwrap(), Some(&id.to_public())).unwrap();
+        let mut s = Sink::new(std::fs::File::create(&path).unwrap(), Some(&to)).unwrap();
         s.write_all(b"rows of a copy").unwrap();
         s.finish().unwrap();
         let raw = std::fs::read(&path).unwrap();
         assert!(raw.starts_with(b"age-encryption.org/v1"), "an age file");
         assert!(!raw.windows(4).any(|w| w == b"rows"), "no plaintext");
         assert_eq!(read_all(&path, Some(&id)).unwrap(), b"rows of a copy");
-        let other = age::x25519::Identity::generate();
+        let other = Key::Pq(age::pq::Identity::generate());
         assert!(read_all(&path, Some(&other)).is_err());
+        assert!(read_all(&path, Some(&Key::Classic(classic()))).is_err());
         // Without a recipient it is the plain bytes.
         let plain = dir.join("p");
         let mut s = Sink::new(std::fs::File::create(&plain).unwrap(), None).unwrap();
@@ -594,7 +710,8 @@ mod tests {
             &fake_kms,
         )
         .unwrap();
-        assert_eq!(id.to_public().to_string(), seal.recipient);
+        assert!(matches!(id, Key::Pq(_)));
+        assert_eq!(id.recipient(), seal.recipient);
         // An edited header changes the context: KMS refuses.
         let mut edited = ctx();
         edited.insert("database".into(), "other".into());
@@ -608,8 +725,30 @@ mod tests {
         assert!(e.contains("not a key id"), "{e}");
         // A wrapped key that opens to another identity is refused.
         let mut swapped = seal.clone();
-        swapped.recipient = age::x25519::Identity::generate().to_public().to_string();
+        swapped.recipient = age::pq::Identity::generate().to_public().to_string();
         assert!(open(&swapped, &scope, &ctx(), &fake_kms).is_err());
+    }
+
+    /// A KMS dump made before 0.5.6 wraps a classic key: it still opens.
+    #[test]
+    fn a_kms_dump_with_a_classic_key_still_opens() {
+        let old = classic();
+        let secret = old.to_string();
+        let wrapped = fake_kms(
+            &kms_encrypt_args("alias/pgman-dumps", &Default::default(), &ctx()),
+            secret.expose_secret().as_bytes(),
+        )
+        .unwrap();
+        let seal = Seal {
+            kind: "kms".into(),
+            recipient: old.to_public().to_string(),
+            kms_key: Some("alias/pgman-dumps".into()),
+            kms_region: Some("eu-west-2".into()),
+            wrapped: Some(wrapped),
+        };
+        let id = open(&seal, &Default::default(), &ctx(), &fake_kms).unwrap();
+        assert!(matches!(id, Key::Classic(_)));
+        assert_eq!(id.recipient(), seal.recipient);
     }
 
     #[test]
@@ -626,8 +765,9 @@ mod tests {
 
     #[test]
     fn identities_are_found_by_their_public_key() {
-        let a = age::x25519::Identity::generate();
-        let b = age::x25519::Identity::generate();
+        // A post-quantum key and a classic one kept for old dumps.
+        let a = age::pq::Identity::generate();
+        let b = classic();
         let text = format!(
             "# a comment\n\n{}\n{}\nnot a key\n",
             a.to_string().expose_secret(),
@@ -635,12 +775,17 @@ mod tests {
         );
         let found = identities_in(&text);
         assert_eq!(found.len(), 2);
-        assert_eq!(found[1].to_public().to_string(), b.to_public().to_string());
+        assert!(matches!(found[0], Key::Pq(_)) && matches!(found[1], Key::Classic(_)));
+        assert_eq!(found[0].recipient(), a.to_public().to_string());
+        assert_eq!(found[1].recipient(), b.to_public().to_string());
     }
 
     #[test]
     fn short_keeps_the_ends_of_a_public_key() {
         assert_eq!(short("age1abcdefghijklmnopqrstuvwxyz"), "age1abcde…wxyz");
         assert_eq!(short("age1short"), "age1short");
+        let pq = age::pq::Identity::generate().to_public().to_string();
+        let s = short(&pq);
+        assert!(s.starts_with("age1pq1") && s.chars().count() == 14, "{s}");
     }
 }

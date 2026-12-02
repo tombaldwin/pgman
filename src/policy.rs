@@ -330,7 +330,7 @@ mod tests {
 
     /// An operator's age key: the gates below are about everything else.
     fn key() -> String {
-        format!("age:{}", age::x25519::Identity::generate().to_public())
+        format!("age:{}", age::pq::Identity::generate().to_public())
     }
 
     fn settings(dump: Option<DumpMode>, unattended: bool) -> EnvSettings {

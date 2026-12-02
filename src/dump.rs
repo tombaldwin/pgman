@@ -1764,10 +1764,7 @@ mod tests {
         let p = effective(false, None, None).unwrap();
         assert_eq!(unencrypted_note(&p, Kind::Raw, "staging"), None);
         let keyed = EnvSettings {
-            encrypt: Some(format!(
-                "age:{}",
-                age::x25519::Identity::generate().to_public()
-            )),
+            encrypt: Some(format!("age:{}", age::pq::Identity::generate().to_public())),
             ..EnvSettings::default()
         };
         let p = effective(true, Some(&keyed), None).unwrap();

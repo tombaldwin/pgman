@@ -660,7 +660,7 @@ struct ArchiveRun<'a> {
     stop: &'a std::sync::atomic::AtomicBool,
     say: &'a (dyn Fn(String) + Send + Sync),
     /// Every file is encrypted to it, when there is one.
-    to: Option<&'a age::x25519::Recipient>,
+    to: Option<&'a age::pq::Recipient>,
 }
 
 /// pg_dump's arguments for a masked archive's schema: no rows, no
@@ -1304,7 +1304,7 @@ pub fn is_archive(path: &Path) -> bool {
 /// archive meanwhile.
 pub struct OpenArchive {
     pub manifest: Manifest,
-    pub key: Option<age::x25519::Identity>,
+    pub key: Option<crate::crypt::Key>,
     pub schema: PathBuf,
     /// The manifest's fingerprint, from the bytes that were checked:
     /// what the journal recorded for the dump ([`crate::copies::print_of`]).
@@ -1401,7 +1401,7 @@ impl OpenArchive {
 pub fn finish_raw_archive(
     dir: &Path,
     header: &Header,
-    to: &age::x25519::Recipient,
+    to: &age::pq::Recipient,
 ) -> Result<(), String> {
     use std::io::Write;
     let manifest = Manifest {
@@ -1474,7 +1474,7 @@ pub fn open_archive(dir: &Path) -> Result<OpenArchive, String> {
 fn open_archive_with(
     dir: &Path,
     header: &Header,
-    key: Option<age::x25519::Identity>,
+    key: Option<crate::crypt::Key>,
     cache: &Path,
 ) -> Result<OpenArchive, String> {
     let (manifest, print) = checked_manifest_with(dir, header, key.as_ref())?;
@@ -1554,7 +1554,7 @@ impl<R: std::io::Read> Hashing<R> {
 fn copy_checked(
     from: &Path,
     to: &Path,
-    key: Option<&age::x25519::Identity>,
+    key: Option<&crate::crypt::Key>,
     want: &str,
 ) -> Result<(), String> {
     let name = from
@@ -1665,7 +1665,7 @@ pub fn checked_manifest(dir: &Path) -> Result<Manifest, String> {
 fn checked_manifest_with(
     dir: &Path,
     header: &Header,
-    key: Option<&age::x25519::Identity>,
+    key: Option<&crate::crypt::Key>,
 ) -> Result<(Manifest, String), String> {
     use std::io::Read;
     let path = dir.join(archive::MANIFEST);
@@ -1870,13 +1870,12 @@ mod tests {
         assert!(e.contains("checksum differs"), "{e}");
         // Encrypted: decrypted into the copy, checked against what is on
         // disk, every byte of it.
-        let key = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
+        let to = id.to_public();
+        let key = crate::crypt::Key::Pq(id);
         let sealed = dir.join("sealed");
-        let mut s = crate::crypt::Sink::new(
-            std::fs::File::create(&sealed).unwrap(),
-            Some(&key.to_public()),
-        )
-        .unwrap();
+        let mut s =
+            crate::crypt::Sink::new(std::fs::File::create(&sealed).unwrap(), Some(&to)).unwrap();
         s.write_all(b"secret schema").unwrap();
         s.finish().unwrap();
         let want = archive::sha256_file(&sealed).unwrap();
@@ -1921,14 +1920,13 @@ mod tests {
 
     /// An encrypted archive as a dump writes one: every file but the
     /// header through a [`crate::crypt::Sink`].
-    fn sealed_archive(dir: &Path, key: &age::x25519::Identity, header: &Header) {
+    fn sealed_archive(dir: &Path, to: &age::pq::Recipient, header: &Header) {
         use std::io::Write;
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir.join("data")).unwrap();
-        let to = key.to_public();
         let write = |path: PathBuf, bytes: &[u8]| {
             let mut s =
-                crate::crypt::Sink::new(std::fs::File::create(&path).unwrap(), Some(&to)).unwrap();
+                crate::crypt::Sink::new(std::fs::File::create(&path).unwrap(), Some(to)).unwrap();
             s.write_all(bytes).unwrap();
             s.finish().unwrap();
         };
@@ -1959,7 +1957,9 @@ mod tests {
     fn an_encrypted_archive_opens_with_its_key_and_its_header_is_bound() {
         let dir =
             std::env::temp_dir().join(format!("pgman-sealed-{}.pgman-dump", std::process::id()));
-        let key = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
+        let to = id.to_public();
+        let key = crate::crypt::Key::Pq(id);
         let header = Header {
             format: archive::FORMAT,
             pgman: "0.4.5".into(),
@@ -1972,13 +1972,13 @@ mod tests {
             protected: true,
             seal: Some(crate::crypt::Seal {
                 kind: "age".into(),
-                recipient: key.to_public().to_string(),
+                recipient: to.to_string(),
                 kms_key: None,
                 kms_region: None,
                 wrapped: None,
             }),
         };
-        sealed_archive(&dir, &key, &header);
+        sealed_archive(&dir, &to, &header);
         // Nothing readable on disk but the header.
         let manifest = std::fs::read(dir.join(archive::MANIFEST)).unwrap();
         assert!(
@@ -1993,7 +1993,7 @@ mod tests {
         drop(opened);
         assert!(!temp.exists(), "the decrypted schema is removed with it");
         // Another key opens nothing.
-        let other = age::x25519::Identity::generate();
+        let other = crate::crypt::Key::Pq(age::pq::Identity::generate());
         assert!(open_archive_with(&dir, &header, Some(other), &cache).is_err());
         // A plain header edited to say another source: the encrypted
         // manifest's copy disagrees.
@@ -2020,7 +2020,9 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(base.join("sentinel"), b"keep").unwrap();
         let dir = base.join("a.pgman-dump");
-        let key = age::x25519::Identity::generate();
+        let id = age::pq::Identity::generate();
+        let to = id.to_public();
+        let key = crate::crypt::Key::Pq(id);
         for copy in ["../../..", "abcdefg\u{e9}", ""] {
             let header = Header {
                 format: archive::FORMAT,
@@ -2034,13 +2036,13 @@ mod tests {
                 protected: true,
                 seal: Some(crate::crypt::Seal {
                     kind: "age".into(),
-                    recipient: key.to_public().to_string(),
+                    recipient: to.to_string(),
                     kms_key: None,
                     kms_region: None,
                     wrapped: None,
                 }),
             };
-            sealed_archive(&dir, &key, &header);
+            sealed_archive(&dir, &to, &header);
             let e = open_archive_with(&dir, &header, Some(key.clone()), &cache)
                 .map(|_| ())
                 .unwrap_err();
