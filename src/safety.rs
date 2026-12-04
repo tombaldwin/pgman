@@ -2207,6 +2207,54 @@ pub(crate) fn strip_sql_comments(sql: &str) -> String {
     out
 }
 
+/// `sql` without its comments, for a person to read: comments taken out
+/// as [`strip_sql_comments`] takes them, then lines left blank dropped
+/// and trailing whitespace trimmed — but only outside quoted text, so a
+/// string literal, quoted identifier or dollar-quoted body keeps every
+/// byte, blank lines and trailing spaces included. Pure.
+pub(crate) fn code_for_reading(sql: &str) -> String {
+    // The text without comments, and for each byte whether it is quoted.
+    let mut text = String::with_capacity(sql.len());
+    let mut quoted: Vec<bool> = Vec::with_capacity(sql.len());
+    for span in scan(sql) {
+        let part = &sql[span.start..span.end];
+        let (keep, q) = match span.kind {
+            SpanKind::LineComment => ("", false),
+            SpanKind::BlockComment if span.terminated => (" ", false),
+            // Unclosed: its text stays, as `strip_sql_comments` keeps it.
+            SpanKind::BlockComment => (&part[2..], true),
+            SpanKind::Code => (part, false),
+            _ => (part, true),
+        };
+        text.push_str(keep);
+        quoted.extend(std::iter::repeat_n(q, keep.len()));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let q = &quoted[start..start + body.len()];
+        // Trailing whitespace outside quoted text goes; inside stays.
+        let mut cut = body.len();
+        for (i, c) in body.char_indices().rev() {
+            if c.is_whitespace() && !q[i] {
+                cut = i;
+            } else {
+                break;
+            }
+        }
+        let kept = &body[..cut];
+        let ends_quoted = line.ends_with('\n') && quoted[end - 1];
+        if !kept.is_empty() || q.iter().any(|b| *b) || ends_quoted {
+            out.push_str(kept);
+            out.push('\n');
+        }
+        start = end;
+    }
+    out
+}
+
 /// The identifier-shaped tokens of `s`, as Postgres would lex them: maximal
 /// runs of `ident_cont` characters — `[A-Za-z0-9_$]` and every non-ASCII
 /// character, whose bytes are all `>= 0x80` (see [`is_ident_cont_byte`]).
@@ -2286,6 +2334,39 @@ pub(crate) fn code_tokens(sql: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod code_for_reading_tests {
+    use super::*;
+
+    #[test]
+    fn comments_and_blank_code_lines_go_and_quoted_text_keeps_every_byte() {
+        assert_eq!(
+            code_for_reading("-- why\n\nBEGIN;   \n/* a\nb */ select 1; -- tail\n\nCOMMIT;\n"),
+            "BEGIN;\n  select 1;\nCOMMIT;\n"
+        );
+        // Trailing spaces and blank lines inside a literal stay.
+        assert_eq!(
+            code_for_reading("insert into t values ('alpha   \n\nbeta');  \n"),
+            "insert into t values ('alpha   \n\nbeta');\n"
+        );
+        // A dollar body and a quoted identifier, likewise.
+        assert_eq!(
+            code_for_reading("DO $$\n  -- keep  \n\n$$;\nselect \"a  \n\";\n"),
+            "DO $$\n  -- keep  \n\n$$;\nselect \"a  \n\";\n"
+        );
+        // An unclosed block comment keeps its text.
+        assert_eq!(
+            code_for_reading("select 1; /* drop table t;"),
+            "select 1;  drop table t;\n"
+        );
+        // CRLF: the CR goes with the line's trailing whitespace.
+        assert_eq!(
+            code_for_reading("select 1;\r\n-- x\r\nselect 2;\r\n"),
+            "select 1;\nselect 2;\n"
+        );
+    }
 }
 
 #[cfg(test)]

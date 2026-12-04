@@ -13,6 +13,12 @@ window: PLAN.md — an item lives in exactly one of the two.
   only sets a guard there keeps every database read-only, which no lift
   answers (found by the second Fable review of `run`'s lift). Pre-existing
   merge semantics; a project block should only tighten what it names.
+- **`standard_conforming_strings = off` in a script.** pgman's lexer
+  reads `'…'` as the server does by default; a script that turns the
+  setting off and then writes `'\''` is split, classified and (in MCP
+  `run`'s long-script view) stripped of comments by a lexer that no
+  longer matches the server's. Refusing a script that sets it would
+  close it (third Fable review of `run`).
 - **A script's notices are queued unbounded while one statement runs.**
   `run` keeps 200 and counts the rest, but a `DO` loop that raises a
   notice per row queues them all in memory until the statement ends.

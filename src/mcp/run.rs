@@ -233,8 +233,9 @@ pub struct Shown {
 /// [`CONFIRM_SQL_BUDGET`]; else its code, comments taken out by the
 /// lexer the safety checks use (a `--` inside a string or a DO body is
 /// no comment, and stays; an unclosed `/*` keeps its text) and lines
-/// left blank dropped — what the server executes, comments being
-/// nothing to it. `cut` when even that doesn't fit. Pure.
+/// left blank dropped, never inside quoted text
+/// ([`crate::safety::code_for_reading`]) — what the server executes,
+/// comments being nothing to it. `cut` when even that doesn't fit. Pure.
 pub fn shown(text: &str) -> Shown {
     if text.chars().count() <= CONFIRM_SQL_BUDGET {
         return Shown {
@@ -243,11 +244,7 @@ pub fn shown(text: &str) -> Shown {
             cut: false,
         };
     }
-    let code: String = crate::safety::strip_sql_comments(text)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| format!("{}\n", l.trim_end()))
-        .collect();
+    let code = crate::safety::code_for_reading(text);
     let cut = code.chars().count() > CONFIRM_SQL_BUDGET;
     Shown {
         text: code,
@@ -622,6 +619,15 @@ mod tests {
             "x".repeat(CONFIRM_SQL_BUDGET)
         );
         assert!(shown(&body).text.contains("-- keep"));
+        // Whitespace inside a literal is shown as it runs.
+        let literal = format!(
+            "/* {} */\ninsert into t values ('alpha   \n\nbeta');\n",
+            "x".repeat(CONFIRM_SQL_BUDGET)
+        );
+        assert_eq!(
+            shown(&literal).text,
+            "\ninsert into t values ('alpha   \n\nbeta');\n".trim_start()
+        );
         assert!(
             shown("select 1; -- short\n").text.contains("-- short"),
             "what fits is shown as it is"
