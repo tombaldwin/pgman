@@ -374,6 +374,126 @@ pub struct Outcome {
     /// The open transaction rolled back after a failure or cancel: the
     /// index of its BEGIN and how many statements it had run.
     pub rolled_back: Option<(usize, usize)>,
+    /// What the server said while it ran (`RAISE NOTICE`, warnings): the
+    /// index of the statement it came during, and the text, at most
+    /// [`MAX_NOTICES`] of them.
+    pub notices: Vec<(usize, String)>,
+    /// Notices past [`MAX_NOTICES`], counted, not kept.
+    pub notices_dropped: usize,
+}
+
+/// The most notices a run keeps, and the longest one kept whole: a
+/// script that raises one per row would otherwise fill the reply.
+pub const MAX_NOTICES: usize = 200;
+pub const MAX_NOTICE_CHARS: usize = 1000;
+
+/// The savepoint a dry run stands in for a script's transaction with.
+pub const DRY_SAVEPOINT: &str = "pgman_dry_run";
+
+/// Why `statements` can't be dry-run, if they can't. A dry run runs the
+/// whole script in one transaction of pgman's and rolls it back, the
+/// script's own transactions standing in as savepoints; so nothing that
+/// can't run in a transaction (VACUUM, CONCURRENTLY…), and no
+/// transaction mode a savepoint can't take (`BEGIN READ ONLY`, `SET
+/// TRANSACTION …`), which the dry run would quietly drop. Pure.
+pub fn dry_run_refusal(statements: &[String]) -> Option<String> {
+    for (i, stmt) in statements.iter().enumerate() {
+        let n = i + 1;
+        if let Some(what) = super::apply::needs_no_transaction(stmt) {
+            return Some(format!(
+                "statement {n} is {what}, which can't run in a transaction, so it can't be dry-run"
+            ));
+        }
+        let toks = crate::safety::code_tokens(&crate::safety::strip_sql_comments(stmt));
+        let t = |i: usize| toks.get(i).map(String::as_str);
+        let modes = match (t(0), t(1)) {
+            (Some("set"), Some("transaction")) => true,
+            (Some("set"), Some("session")) if t(2) == Some("characteristics") => true,
+            (Some("begin"), Some("work" | "transaction")) => toks.len() > 2,
+            (Some("begin"), _) => toks.len() > 1,
+            (Some("start"), Some("transaction")) => toks.len() > 2,
+            _ => false,
+        };
+        if modes {
+            return Some(format!(
+                "statement {n} sets a transaction mode, which a dry run (savepoints in one transaction) can't take; run it without dry_run"
+            ));
+        }
+    }
+    None
+}
+
+/// What a dry run sends for `stmt`, `open` saying whether the script has
+/// a transaction open: its `BEGIN` becomes a savepoint, its `COMMIT`
+/// releases it once deferred constraints are checked, its `ROLLBACK`
+/// rolls back to it. A `BEGIN` inside a transaction or a `COMMIT` outside
+/// one, which the server only warns about, sends nothing. Anything else
+/// is sent as it is. Pure.
+pub fn dry_steps(stmt: &str, open: bool) -> Vec<String> {
+    let save = format!("SAVEPOINT {DRY_SAVEPOINT}");
+    let commit = [
+        "SET CONSTRAINTS ALL IMMEDIATE".to_string(),
+        format!("RELEASE SAVEPOINT {DRY_SAVEPOINT}"),
+    ];
+    let rollback = [
+        format!("ROLLBACK TO SAVEPOINT {DRY_SAVEPOINT}"),
+        format!("RELEASE SAVEPOINT {DRY_SAVEPOINT}"),
+    ];
+    match (tx_effect(stmt), open) {
+        (TxEffect::Begin, false) => vec![save],
+        (TxEffect::Begin, true) => vec![],
+        (TxEffect::Commit | TxEffect::Rollback, false) => vec![],
+        (TxEffect::Commit, true) => commit.to_vec(),
+        (TxEffect::Rollback, true) => rollback.to_vec(),
+        (TxEffect::Chain(commits), true) => {
+            let mut v = if commits {
+                commit.to_vec()
+            } else {
+                rollback.to_vec()
+            };
+            v.push(save);
+            v
+        }
+        // Outside a transaction the server refuses AND CHAIN; so does
+        // the savepoint's release, there being none.
+        (TxEffect::Chain(_), false) => vec![stmt.to_string()],
+        _ => vec![stmt.to_string()],
+    }
+}
+
+/// Take what the server has said so far into `o`, as said during
+/// statement `i`.
+fn take_notices(
+    notices: &mut Option<&mut tokio::sync::mpsc::UnboundedReceiver<crate::conn::NoticeMsg>>,
+    i: usize,
+    o: &mut Outcome,
+) {
+    let Some(rx) = notices.as_mut() else { return };
+    while let Ok(n) = rx.try_recv() {
+        if o.notices.len() >= MAX_NOTICES {
+            o.notices_dropped += 1;
+            continue;
+        }
+        o.notices.push((i, notice_text(&n)));
+    }
+}
+
+/// One line for a notice: its severity and message, then its detail
+/// and hint, cut at [`MAX_NOTICE_CHARS`]. Server text, so made safe to
+/// show. Pure.
+pub fn notice_text(n: &crate::conn::NoticeMsg) -> String {
+    let mut s = format!("{}: {}", n.severity, n.message);
+    if let Some(d) = &n.detail {
+        s.push_str(&format!(" (detail: {d})"));
+    }
+    if let Some(h) = &n.hint {
+        s.push_str(&format!(" (hint: {h})"));
+    }
+    let s = crate::batch::terminal_safe(&s);
+    match s.char_indices().nth(MAX_NOTICE_CHARS) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s,
+    }
 }
 
 /// Set up a session for [`run`]: each statement waits at most
@@ -393,13 +513,31 @@ pub async fn prepare_session(client: &tokio_postgres::Client) -> Result<(), Stri
 /// Run `statements` in order on `client`, each through the extended
 /// protocol (one command per string, as checked), stopping at the first
 /// failure or when `stop` says so; an open transaction then rolls back.
+/// `notices`, the receiver of the connection's notices, collects what
+/// the server said during each statement.
+///
+/// `dry`: all of it in one transaction that is rolled back at the end,
+/// the script's transactions as savepoints ([`dry_steps`]); the caller
+/// has checked [`dry_run_refusal`]. The counts are then what would have
+/// committed.
 pub async fn run(
     client: &tokio_postgres::Client,
     statements: &[String],
     stop: &(dyn Fn() -> bool + Send + Sync),
+    mut notices: Option<&mut tokio::sync::mpsc::UnboundedReceiver<crate::conn::NoticeMsg>>,
+    dry: bool,
 ) -> Outcome {
     let mut o = Outcome::default();
     let mut open: Option<(usize, usize)> = None;
+    if dry {
+        if let Err(e) = client.batch_execute("BEGIN").await {
+            o.failed = Some((
+                0,
+                format!("could not begin the dry run's transaction: {}", message(&e)),
+            ));
+            return o;
+        }
+    }
     for (i, stmt) in statements.iter().enumerate() {
         if stop() {
             o.cancelled = Some(i);
@@ -409,12 +547,22 @@ pub async fn run(
         // take hours, and a concurrent build cut short is left INVALID:
         // no statement timeout for it, as `apply --outside` does. The
         // lock timeout stays.
-        let long = open.is_none() && super::apply::needs_no_transaction(stmt).is_some();
+        let long = !dry && open.is_none() && super::apply::needs_no_transaction(stmt).is_some();
         let ran = if long {
             run_untimed(client, stmt).await
+        } else if dry {
+            let mut ran = Ok(());
+            for step in dry_steps(stmt, open.is_some()) {
+                ran = client.execute(step.as_str(), &[]).await.map(drop);
+                if ran.is_err() {
+                    break;
+                }
+            }
+            ran
         } else {
             client.execute(stmt.as_str(), &[]).await.map(drop)
         };
+        take_notices(&mut notices, i, &mut o);
         if let Err(e) = ran {
             o.failed = Some((i, message(&e)));
             break;
@@ -446,8 +594,18 @@ pub async fn run(
     }
     if let Some(tx) = open {
         if o.failed.is_some() || o.cancelled.is_some() {
-            let _ = client.batch_execute("ROLLBACK").await;
             o.rolled_back = Some(tx);
+            if !dry {
+                let _ = client.batch_execute("ROLLBACK").await;
+            }
+        }
+    }
+    if dry {
+        // Everything, whatever happened: that is what a dry run is.
+        // If it can't be sent the connection is gone, and the server
+        // rolls back what it had open.
+        if let Err(e) = client.batch_execute("ROLLBACK").await {
+            tracing::warn!(target: "pgman::run", error = %message(&e), "dry run's ROLLBACK not sent; the server rolls back on disconnect");
         }
     }
     o
@@ -497,6 +655,105 @@ mod tests {
         assert_eq!(segs[1].line, 3);
         assert_eq!(segs[1].sql, "insert into log values (1);\n");
         assert_eq!(segs[2].database.as_deref(), Some("Odd \"name\""));
+    }
+
+    #[test]
+    fn a_dry_run_stands_savepoints_in_for_the_scripts_transactions() {
+        let sp = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(dry_steps("BEGIN", false), sp(&["SAVEPOINT pgman_dry_run"]));
+        assert_eq!(dry_steps("BEGIN", true), sp(&[]));
+        assert_eq!(
+            dry_steps("COMMIT", true),
+            sp(&[
+                "SET CONSTRAINTS ALL IMMEDIATE",
+                "RELEASE SAVEPOINT pgman_dry_run"
+            ])
+        );
+        assert_eq!(dry_steps("end", false), sp(&[]));
+        assert_eq!(
+            dry_steps("ROLLBACK", true),
+            sp(&[
+                "ROLLBACK TO SAVEPOINT pgman_dry_run",
+                "RELEASE SAVEPOINT pgman_dry_run"
+            ])
+        );
+        assert_eq!(
+            dry_steps("COMMIT AND CHAIN", true),
+            sp(&[
+                "SET CONSTRAINTS ALL IMMEDIATE",
+                "RELEASE SAVEPOINT pgman_dry_run",
+                "SAVEPOINT pgman_dry_run"
+            ])
+        );
+        assert_eq!(
+            dry_steps("ROLLBACK AND CHAIN", true),
+            sp(&[
+                "ROLLBACK TO SAVEPOINT pgman_dry_run",
+                "RELEASE SAVEPOINT pgman_dry_run",
+                "SAVEPOINT pgman_dry_run"
+            ])
+        );
+        // A script's own savepoints, and everything else, go as they are.
+        assert_eq!(
+            dry_steps("ROLLBACK TO SAVEPOINT a", true),
+            sp(&["ROLLBACK TO SAVEPOINT a"])
+        );
+        assert_eq!(
+            dry_steps("update t set a = 1", true),
+            sp(&["update t set a = 1"])
+        );
+    }
+
+    #[test]
+    fn a_dry_run_refuses_what_it_would_quietly_change() {
+        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            dry_run_refusal(&s(&["BEGIN", "update t set a = 1", "COMMIT"])),
+            None
+        );
+        assert_eq!(dry_run_refusal(&s(&["begin work", "commit"])), None);
+        assert_eq!(dry_run_refusal(&s(&["start transaction", "commit"])), None);
+        for (stmts, why) in [
+            (s(&["select 1", "vacuum t"]), "statement 2 is VACUUM"),
+            (s(&["create index concurrently i on t (a)"]), "CONCURRENTLY"),
+            (s(&["BEGIN READ ONLY"]), "transaction mode"),
+            (
+                s(&["BEGIN ISOLATION LEVEL SERIALIZABLE"]),
+                "transaction mode",
+            ),
+            (s(&["start transaction read write"]), "transaction mode"),
+            (
+                s(&["BEGIN", "SET TRANSACTION READ ONLY"]),
+                "statement 2 sets",
+            ),
+            (
+                s(&["SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"]),
+                "transaction mode",
+            ),
+        ] {
+            let got = dry_run_refusal(&stmts).unwrap_or_default();
+            assert!(got.contains(why), "{stmts:?}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_notice_is_one_safe_line_and_never_too_long() {
+        let n = crate::conn::NoticeMsg {
+            severity: "NOTICE".into(),
+            message: "updated 3 \x1b]0;x\x07row(s)".into(),
+            detail: Some("d".into()),
+            hint: Some("h".into()),
+        };
+        let t = notice_text(&n);
+        assert!(t.starts_with("NOTICE: updated 3 ]0;xrow(s)"), "{t}");
+        assert!(t.ends_with(" (detail: d) (hint: h)"), "{t}");
+        let long = crate::conn::NoticeMsg {
+            severity: "NOTICE".into(),
+            message: "é".repeat(5000),
+            detail: None,
+            hint: None,
+        };
+        assert_eq!(notice_text(&long).chars().count(), MAX_NOTICE_CHARS + 1);
     }
 
     #[test]

@@ -1143,10 +1143,22 @@ pub async fn connect_via_writable(
     via: Option<u16>,
     statement_timeout_ms: u64,
 ) -> Result<Arc<tokio_postgres::Client>, String> {
+    let (notice_tx, _) = tokio::sync::mpsc::unbounded_channel();
+    connect_via_writable_heard(dsn, via, statement_timeout_ms, notice_tx).await
+}
+
+/// [`connect_via_writable`], with the server's notices (`RAISE NOTICE`,
+/// warnings) sent to `notice_tx`: for a script whose output is part of
+/// its result.
+pub async fn connect_via_writable_heard(
+    dsn: Dsn,
+    via: Option<u16>,
+    statement_timeout_ms: u64,
+    notice_tx: tokio::sync::mpsc::UnboundedSender<NoticeMsg>,
+) -> Result<Arc<tokio_postgres::Client>, String> {
     if dsn.ssh_tunnel.is_some() {
         return Err("connect_via_writable: the caller opens the tunnel".to_string());
     }
-    let (notice_tx, _) = tokio::sync::mpsc::unbounded_channel();
     let (notification_tx, _) = tokio::sync::mpsc::unbounded_channel();
     let (client, _) = connect_inner(
         dsn,

@@ -10528,6 +10528,26 @@ fn a_script_is_refused_before_it_runs_anything() {
     );
 }
 
+/// What the server says while a script runs (a DO block's RAISE
+/// NOTICE) goes to stderr with the statement it came during.
+#[cfg(unix)]
+#[test]
+fn a_scripts_notices_are_printed_with_their_statement() {
+    let (home, out) = run_home("run-notice");
+    std::fs::write(
+        out.join("n.sql"),
+        "SELECT 1;\nDO $$ BEGIN RAISE NOTICE 'checked % rows', 3; END $$;\n",
+    )
+    .unwrap();
+    let o = pgman_in(&home, &out, &["run", "local", "n.sql", "--yes"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(
+        err.contains("NOTICE: checked 3 rows\n  during: DO $$ BEGIN RAISE NOTICE"),
+        "{err}"
+    );
+}
+
 /// Ctrl-C during a statement cancels it on the server and rolls back
 /// the open transaction.
 #[cfg(unix)]

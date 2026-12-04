@@ -9,6 +9,7 @@
 //! doesn't answer; `y` or `--yes` otherwise. A failure stops the script
 //! and says what stayed committed.
 
+use crate::inventory::execute::Named;
 use crate::inventory::target::{self, Resolved, Want};
 use crate::query::script::{self, Outcome, Plan};
 use std::path::PathBuf;
@@ -87,6 +88,18 @@ pub fn question(
     protected_name: Option<&str>,
     timeout_ms: u64,
 ) -> (String, String) {
+    let q = described(plan, file, base, &limits(timeout_ms));
+    match protected_name {
+        Some(name) => (
+            format!("{q}\n{name} is protected: type {name} to go on: "),
+            name.to_string(),
+        ),
+        None => (format!("{q}\ngo on? [y/N] "), "y".to_string()),
+    }
+}
+
+/// What a script will run, where, and within what `limits`. Pure.
+pub fn described(plan: &Plan, file: &str, base: &Resolved, limits: &str) -> String {
     let first = &plan.segments[0];
     let mut q = format!(
         "run {file} on {}: {} statement(s) — {} transaction(s), {} statement(s) outside one, each committing as it runs",
@@ -105,7 +118,7 @@ pub fn question(
             seg.statements.len()
         ));
     }
-    q.push_str(&format!("\n  {}", limits(timeout_ms)));
+    q.push_str(&format!("\n  {limits}"));
     let confirms: Vec<String> = plan
         .segments
         .iter()
@@ -118,13 +131,7 @@ pub fn question(
     if !confirms.is_empty() {
         q.push_str(&format!("\n  including: {}", confirms.join(", ")));
     }
-    match protected_name {
-        Some(name) => (
-            format!("{q}\n{name} is protected: type {name} to go on: "),
-            name.to_string(),
-        ),
-        None => (format!("{q}\ngo on? [y/N] "), "y".to_string()),
-    }
+    q
 }
 
 /// The target a `\c db` segment runs on: the environment's row for `db`
@@ -160,14 +167,16 @@ fn with_database(base: &Resolved, db: &str) -> Resolved {
 
 /// What a statement may wait and take, said before the script runs.
 /// Pure.
-fn limits(timeout_ms: u64) -> String {
+pub fn limits(timeout_ms: u64) -> String {
+    limits_within(timeout_ms, "statement_timeout_ms in safety.toml")
+}
+
+/// [`limits`], the time limit's origin given. Pure.
+pub fn limits_within(timeout_ms: u64, origin: &str) -> String {
     let run = if timeout_ms == 0 {
         "no time limit".to_string()
     } else {
-        format!(
-            "at most {} (statement_timeout_ms in safety.toml)",
-            human_ms(timeout_ms)
-        )
+        format!("at most {} ({origin})", human_ms(timeout_ms))
     };
     format!(
         "each statement waits at most {} for a lock and runs for {run}; VACUUM and CONCURRENTLY have no time limit",
@@ -202,6 +211,7 @@ pub fn stopped_report(
     before: usize,
     committed_before: usize,
     o: &Outcome,
+    dry: bool,
 ) -> String {
     let total = plan.statements();
     let statements = &plan.segments[seg].statements;
@@ -226,10 +236,14 @@ pub fn stopped_report(
         (None, None) => format!("stopped on {db}"),
     };
     let committed = committed_before + o.committed;
-    out.push_str(&format!(
-        "\n  committed: {committed} statement(s) — those outside a transaction and in transactions that reached COMMIT"
-    ));
-    if let Some((begin, n)) = o.rolled_back {
+    if dry {
+        out.push_str("\n  committed: nothing — a dry run rolls everything back");
+    } else {
+        out.push_str(&format!(
+            "\n  committed: {committed} statement(s) — those outside a transaction and in transactions that reached COMMIT"
+        ));
+    }
+    if let Some((begin, n)) = o.rolled_back.filter(|_| !dry) {
         out.push_str(&format!(
             "\n  rolled back: the transaction begun at statement {} ({n} statement(s) in it undone)",
             before + begin + 1
@@ -240,6 +254,260 @@ pub fn stopped_report(
         out.push_str(&format!("\n  not run: the last {not_run} statement(s)"));
     }
     out
+}
+
+/// A script read and checked, each database it runs on found: what
+/// the operator confirms, and what [`execute`] runs.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub plan: Plan,
+    pub base: Resolved,
+    /// Where each of the plan's segments runs.
+    pub targets: Vec<Resolved>,
+    /// Scoped to the target's environment.
+    pub safety: crate::safety::SafetyConfig,
+    /// The name a protected target is confirmed by typing, and why it
+    /// is protected.
+    pub protected: Option<(String, String)>,
+}
+
+/// Check `text` against `safety` (personal merged with the project's)
+/// for the target `named`, and find each database it runs on. Nothing
+/// connects for writing.
+pub async fn prepare(
+    text: &str,
+    named: &Named,
+    safety: crate::safety::SafetyConfig,
+) -> Result<Prepared, String> {
+    let segments = script::split(text)?;
+    // As `pgman execute` finds it: a connection an environment lists is
+    // named through the environment, so its safety.toml entries apply.
+    let base = crate::inventory::execute::locate(named).await?;
+    let safety = crate::inventory::execute::scoped(&safety, &base);
+    let plan = script::plan(&safety, &base.database, &segments)?;
+    let mut targets = Vec::new();
+    for seg in &plan.segments {
+        let (b, db) = (base.clone(), seg.database.clone());
+        targets.push(
+            tokio::task::spawn_blocking(move || segment_target(&b, &db))
+                .await
+                .map_err(|e| format!("resolve task failed: {e}"))??,
+        );
+    }
+    let protected = targets.iter().find(|t| t.protected).map(|t| {
+        (
+            t.environment.clone().unwrap_or_else(|| t.label.clone()),
+            t.protection(),
+        )
+    });
+    Ok(Prepared {
+        plan,
+        base,
+        targets,
+        safety,
+        protected,
+    })
+}
+
+/// A statement timeout of `ms` (0: none) held to at most `cap` when
+/// there is one. Pure.
+pub fn capped_timeout(ms: u64, cap: Option<u64>) -> u64 {
+    match cap {
+        Some(c) if ms == 0 || ms > c => c,
+        _ => ms,
+    }
+}
+
+/// One database's part of a run: the statements that ran, one line
+/// each, and what the server said during them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Part {
+    pub database: String,
+    /// The first [`MAX_LISTED`] statements that ran, one line each.
+    pub ran: Vec<String>,
+    /// How many ran in all.
+    pub ran_total: usize,
+    /// The statement that failed, one line, and why.
+    pub failed: Option<(String, String)>,
+    /// The statement's one line, then what was said during it.
+    pub notices: Vec<(String, String)>,
+    pub notices_dropped: usize,
+}
+
+/// What a run did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub ok: bool,
+    pub dry: bool,
+    /// What the command line prints: what ran and committed, or where it
+    /// stopped and what stayed.
+    pub summary: String,
+    pub parts: Vec<Part>,
+}
+
+/// Run `p`, segment by segment, each on a connection of its own with the
+/// lock timeout set ([`script::prepare_session`]) and the database's
+/// statement_timeout held to `cap` when there is one. `stop` cancels
+/// between statements; `cancel` receives each connection's cancel token
+/// so a caller can cancel the one running. `dry`: each segment in a
+/// transaction rolled back ([`script::run`]); the caller has checked
+/// [`script::dry_run_refusal`].
+pub async fn execute(
+    p: &Prepared,
+    dry: bool,
+    cap: Option<u64>,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<std::sync::Mutex<Option<tokio_postgres::CancelToken>>>,
+) -> Report {
+    let plan = &p.plan;
+    let (mut before, mut committed, mut transactions) = (0, 0, 0);
+    let mut dbs = Vec::new();
+    let mut parts = Vec::new();
+    let stopped = |summary: String, parts: Vec<Part>| Report {
+        ok: false,
+        dry,
+        summary,
+        parts,
+    };
+    for (i, (seg, t)) in plan.segments.iter().zip(&p.targets).enumerate() {
+        let timeout = capped_timeout(
+            p.safety.profile_for(&seg.database).statement_timeout_ms,
+            cap,
+        );
+        let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
+        let connected = async {
+            let opened = crate::pgtool::open(t).await?;
+            let client = crate::conn::connect_via_writable_heard(
+                opened.dsn.clone(),
+                opened.via,
+                timeout,
+                notice_tx,
+            )
+            .await?;
+            if crate::query::server::facts(&client).await?.in_recovery {
+                return Err(format!(
+                    "{} is a standby; a script runs on a primary",
+                    t.describe()
+                ));
+            }
+            script::prepare_session(&client).await?;
+            Ok::<_, String>((opened, client))
+        }
+        .await;
+        let connected = connected.map_err(|e| crate::pgtool::explain_connect(e, t));
+        let (_opened, client) = match connected {
+            Ok(c) => c,
+            Err(e) if i == 0 => return stopped(e, parts),
+            Err(e) => {
+                let kept = if dry {
+                    "nothing committed: a dry run".to_string()
+                } else {
+                    format!("committed: the {before} statement(s) before it")
+                };
+                return stopped(
+                    format!(
+                        "could not connect to {} for statement {} of {}: {e}\n  {kept}",
+                        seg.database,
+                        before + 1,
+                        plan.statements()
+                    ),
+                    parts,
+                );
+            }
+        };
+        if let Ok(mut c) = cancel.lock() {
+            *c = Some(client.cancel_token());
+        }
+        tracing::info!(target: "pgman::run", database = %seg.database, statements = seg.statements.len(), dry, "script segment starting");
+        let s = stop.clone();
+        let o = script::run(
+            &client,
+            &seg.statements,
+            &move || s.load(Ordering::SeqCst),
+            Some(&mut notice_rx),
+            dry,
+        )
+        .await;
+        parts.push(part_of(&seg.database, &seg.statements, &o));
+        if o.failed.is_some() || o.cancelled.is_some() {
+            tracing::warn!(target: "pgman::run", database = %seg.database, dry, "script stopped");
+            return stopped(
+                stopped_report(plan, i, &seg.database, before, committed, &o, dry),
+                parts,
+            );
+        }
+        before += o.ran;
+        committed += o.committed;
+        transactions += o.transactions;
+        dbs.push(format!("{} on {}", o.ran, seg.database));
+    }
+    tracing::info!(target: "pgman::run", statements = before, dry, "script done");
+    let summary = if dry {
+        format!(
+            "dry run: ran {before} statement(s) ({}), all rolled back; {transactions} transaction(s) would have committed, {} statement(s) as they ran",
+            dbs.join(", "),
+            plan.autocommit
+        )
+    } else {
+        format!(
+            "ran {before} statement(s) ({}): {transactions} transaction(s) committed, {} statement(s) committed as they ran",
+            dbs.join(", "),
+            plan.autocommit
+        )
+    };
+    Report {
+        ok: true,
+        dry,
+        summary,
+        parts,
+    }
+}
+
+/// The most statements a [`Part`] lists: a generated script can have
+/// thousands.
+pub const MAX_LISTED: usize = 200;
+
+/// [`Part`] of `o`, a run of `statements` on `db`. Pure.
+fn part_of(db: &str, statements: &[String], o: &Outcome) -> Part {
+    let line = |i: usize| statements.get(i).map(|s| summary(s)).unwrap_or_default();
+    Part {
+        database: db.to_string(),
+        ran: statements[..o.ran.min(statements.len())]
+            .iter()
+            .take(MAX_LISTED)
+            .map(|s| summary(s))
+            .collect(),
+        ran_total: o.ran,
+        failed: o.failed.as_ref().map(|(i, why)| (line(*i), why.clone())),
+        notices: o
+            .notices
+            .iter()
+            .map(|(i, n)| (line(*i), n.clone()))
+            .collect(),
+        notices_dropped: o.notices_dropped,
+    }
+}
+
+/// The audit line for a script confirmed: where, from what (`source`:
+/// the file, or the file at a commit), `how` (typed the name, ticked,
+/// `--yes`) and by whom.
+pub fn audit_confirmed(p: &Prepared, source: &str, dry: bool, how: &str, who: &str) {
+    let databases: Vec<&str> = p
+        .plan
+        .segments
+        .iter()
+        .map(|s| s.database.as_str())
+        .collect();
+    tracing::info!(target: "pgman::run", place = %p.base.describe(), databases = ?databases, source = %source, statements = p.plan.statements(), protected = p.protected.is_some(), dry, confirmed = how, by = %who, os_user = %std::env::var("USER").unwrap_or_default(), "script confirmed");
+}
+
+/// The audit line for what a confirmed script did.
+pub fn audit_outcome(p: &Prepared, source: &str, r: &Report) {
+    if r.ok {
+        tracing::info!(target: "pgman::run", place = %p.base.describe(), source = %source, dry = r.dry, summary = ?r.summary, "script ran");
+    } else {
+        tracing::warn!(target: "pgman::run", place = %p.base.describe(), source = %source, dry = r.dry, summary = ?r.summary, "script stopped");
+    }
 }
 
 /// Run a script. The question and progress go to stderr; the result is
@@ -264,14 +532,7 @@ pub async fn run_cli(opts: &Opts) -> Result<String, String> {
     }
     let text =
         std::fs::read_to_string(&opts.file).map_err(|e| format!("{}: {e}", opts.file.display()))?;
-    let segments = script::split(&text)?;
-    // As `pgman execute` finds it: a connection an environment lists is
-    // named through the environment, so its safety.toml entries apply.
-    let base = crate::inventory::execute::locate(&crate::inventory::execute::Named::Any(
-        opts.target.clone(),
-    ))
-    .await?;
-    let mut safety = crate::project::merge_safety(
+    let safety = crate::project::merge_safety(
         crate::safety::SafetyConfig::load_personal().0,
         std::env::current_dir()
             .ok()
@@ -279,44 +540,30 @@ pub async fn run_cli(opts: &Opts) -> Result<String, String> {
             .and_then(|(_, cfg)| cfg.safety)
             .as_ref(),
     );
-    // An environment's database: its `ENV/…` entries apply.
-    if let Some(env) = &base.environment {
-        safety = safety.scoped(env, Some(&base.server));
+    let named = crate::inventory::execute::Named::Any(opts.target.clone());
+    let p = prepare(&text, &named, safety).await?;
+    let file = opts.file.display().to_string();
+    if let Some((name, why)) = &p.protected {
+        if opts.yes {
+            return Err(format!(
+                "{name} is protected ({why}): it is confirmed by typing its name, which --yes doesn't answer"
+            ));
+        }
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return Err(format!(
+                "{name} is protected ({why}): it is confirmed by typing its name, and stdin isn't a terminal"
+            ));
+        }
     }
-    let plan = script::plan(&safety, &base.database, &segments)?;
-    let mut targets = Vec::new();
-    for seg in &plan.segments {
-        let (b, db) = (base.clone(), seg.database.clone());
-        targets.push(
-            tokio::task::spawn_blocking(move || segment_target(&b, &db))
-                .await
-                .map_err(|e| format!("resolve task failed: {e}"))??,
-        );
-    }
-    let protected = targets.iter().any(|t| t.protected);
-    let protecting = targets.iter().find(|t| t.protected);
-    let protected_name =
-        protecting.map(|t| t.environment.clone().unwrap_or_else(|| t.label.clone()));
-    let why = protecting.map(|t| t.protection()).unwrap_or_default();
-    if protected && opts.yes {
-        return Err(format!(
-            "{} is protected ({why}): it is confirmed by typing its name, which --yes doesn't answer",
-            protected_name.as_deref().unwrap_or_default()
-        ));
-    }
-    if protected && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        return Err(format!(
-            "{} is protected ({why}): it is confirmed by typing its name, and stdin isn't a terminal",
-            protected_name.as_deref().unwrap_or_default()
-        ));
-    }
-    if !opts.yes {
-        let timeout = safety.profile_for(&base.database).statement_timeout_ms;
+    let how = if opts.yes {
+        "--yes"
+    } else {
+        let timeout = p.safety.profile_for(&p.base.database).statement_timeout_ms;
         let (prompt, accept) = question(
-            &plan,
-            &opts.file.display().to_string(),
-            &base,
-            protected_name.as_deref(),
+            &p.plan,
+            &file,
+            &p.base,
+            p.protected.as_ref().map(|(n, _)| n.as_str()),
             timeout,
         );
         let ok = tokio::task::spawn_blocking(move || crate::pgtool::confirm_cli(&prompt, &accept))
@@ -325,7 +572,13 @@ pub async fn run_cli(opts: &Opts) -> Result<String, String> {
         if !ok {
             return Err("not confirmed; nothing ran".to_string());
         }
-    }
+        if p.protected.is_some() {
+            "typed the name"
+        } else {
+            "answered y"
+        }
+    };
+    audit_confirmed(&p, &file, false, how, "pgman run");
 
     let stop = Arc::new(AtomicBool::new(false));
     let cancel: Arc<std::sync::Mutex<Option<tokio_postgres::CancelToken>>> = Default::default();
@@ -348,65 +601,21 @@ pub async fn run_cli(opts: &Opts) -> Result<String, String> {
             std::process::exit(130);
         });
     }
-    let (mut before, mut committed, mut transactions) = (0, 0, 0);
-    let mut dbs = Vec::new();
-    for (i, (seg, t)) in plan.segments.iter().zip(&targets).enumerate() {
-        let timeout = safety.profile_for(&seg.database).statement_timeout_ms;
-        let connected = async {
-            let opened = crate::pgtool::open(t).await?;
-            let client =
-                crate::conn::connect_via_writable(opened.dsn.clone(), opened.via, timeout).await?;
-            if crate::query::server::facts(&client).await?.in_recovery {
-                return Err(format!(
-                    "{} is a standby; a script runs on a primary",
-                    t.describe()
-                ));
-            }
-            script::prepare_session(&client).await?;
-            Ok::<_, String>((opened, client))
+    let r = execute(&p, false, None, stop, cancel).await;
+    audit_outcome(&p, &file, &r);
+    for part in &r.parts {
+        for (stmt, said) in &part.notices {
+            eprintln!("{said}\n  during: {stmt}");
         }
-        .await;
-        let connected = connected.map_err(|e| crate::pgtool::explain_connect(e, t));
-        let (_opened, client) = match connected {
-            Ok(c) => c,
-            Err(e) if i == 0 => return Err(e),
-            Err(e) => {
-                return Err(format!(
-                    "could not connect to {} for statement {} of {}: {e}\n  committed: the {before} statement(s) before it",
-                    seg.database,
-                    before + 1,
-                    plan.statements()
-                ))
-            }
-        };
-        if let Ok(mut c) = cancel.lock() {
-            *c = Some(client.cancel_token());
+        if part.notices_dropped > 0 {
+            eprintln!("({} more notice(s) not shown)", part.notices_dropped);
         }
-        tracing::info!(target: "pgman::run", database = %seg.database, statements = seg.statements.len(), "script segment starting");
-        let s = stop.clone();
-        let o = script::run(&client, &seg.statements, &move || s.load(Ordering::SeqCst)).await;
-        if o.failed.is_some() || o.cancelled.is_some() {
-            tracing::warn!(target: "pgman::run", database = %seg.database, "script stopped");
-            return Err(stopped_report(
-                &plan,
-                i,
-                &seg.database,
-                before,
-                committed,
-                &o,
-            ));
-        }
-        before += o.ran;
-        committed += o.committed;
-        transactions += o.transactions;
-        dbs.push(format!("{} on {}", o.ran, seg.database));
     }
-    tracing::info!(target: "pgman::run", statements = before, "script done");
-    Ok(format!(
-        "ran {before} statement(s) ({}): {transactions} transaction(s) committed, {} statement(s) committed as they ran",
-        dbs.join(", "),
-        plan.autocommit
-    ))
+    if r.ok {
+        Ok(r.summary)
+    } else {
+        Err(r.summary)
+    }
 }
 
 #[cfg(test)]
@@ -470,6 +679,66 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_holds_a_long_or_unlimited_timeout_to_it() {
+        assert_eq!(capped_timeout(30_000, None), 30_000);
+        assert_eq!(capped_timeout(0, None), 0);
+        assert_eq!(capped_timeout(30_000, Some(600_000)), 30_000);
+        assert_eq!(capped_timeout(0, Some(600_000)), 600_000);
+        assert_eq!(capped_timeout(900_000, Some(600_000)), 600_000);
+    }
+
+    #[test]
+    fn a_part_lists_what_ran_what_failed_and_what_was_said_during_which() {
+        let statements: Vec<String> = ["BEGIN", "update t\n  set a = 1", "DO $$ x $$", "COMMIT"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let o = Outcome {
+            ran: 2,
+            failed: Some((2, "boom".into())),
+            notices: vec![(1, "NOTICE: one".into()), (2, "WARNING: two".into())],
+            notices_dropped: 3,
+            ..Outcome::default()
+        };
+        let part = part_of("ledger", &statements, &o);
+        assert_eq!(part.ran, ["BEGIN", "update t set a = 1"]);
+        assert_eq!(part.ran_total, 2);
+        let many: Vec<String> = (0..MAX_LISTED + 5).map(|i| format!("select {i}")).collect();
+        let all = Outcome {
+            ran: many.len(),
+            ..Outcome::default()
+        };
+        let listed = part_of("ledger", &many, &all);
+        assert_eq!(
+            (listed.ran.len(), listed.ran_total),
+            (MAX_LISTED, MAX_LISTED + 5)
+        );
+        assert_eq!(part.failed, Some(("DO $$ x $$".into(), "boom".into())));
+        assert_eq!(
+            part.notices,
+            [
+                ("update t set a = 1".to_string(), "NOTICE: one".to_string()),
+                ("DO $$ x $$".to_string(), "WARNING: two".to_string())
+            ]
+        );
+        assert_eq!(part.notices_dropped, 3);
+    }
+
+    #[test]
+    fn a_dry_run_that_stops_says_nothing_was_committed() {
+        let p = plan_of("BEGIN;\ninsert into t values (1);\ninsert into t values (2);\nCOMMIT;\n");
+        let o = Outcome {
+            ran: 2,
+            failed: Some((2, "duplicate key".into())),
+            rolled_back: Some((0, 1)),
+            ..Outcome::default()
+        };
+        let r = stopped_report(&p, 0, "ledger", 0, 0, &o, true);
+        assert!(r.contains("committed: nothing — a dry run"), "{r}");
+        assert!(!r.contains("rolled back: the transaction"), "{r}");
+    }
+
+    #[test]
     fn connecting_to_a_prod_named_database_makes_it_protected() {
         let t = with_database(&base(), "ledger_prod");
         assert!(t.protected && t.label == "ledger_prod" && t.connect.dsn.dbname == "ledger_prod");
@@ -492,8 +761,9 @@ mod tests {
             failed: Some((3, "duplicate key".into())),
             cancelled: None,
             rolled_back: Some((1, 1)),
+            ..Outcome::default()
         };
-        let r = stopped_report(&p, 0, "ledger", 0, 0, &o);
+        let r = stopped_report(&p, 0, "ledger", 0, 0, &o, false);
         assert!(
             r.starts_with("statement 4 of 6 failed on ledger: duplicate key"),
             "{r}"
@@ -514,7 +784,7 @@ mod tests {
             failed: Some((0, "canceling statement due to lock timeout".into())),
             ..Outcome::default()
         };
-        let r = stopped_report(&p, 0, "ledger", 0, 0, &o);
+        let r = stopped_report(&p, 0, "ledger", 0, 0, &o, false);
         assert!(r.contains("leaves an INVALID index: drop it"), "{r}");
     }
 
@@ -528,8 +798,9 @@ mod tests {
             failed: None,
             cancelled: Some(0),
             rolled_back: None,
+            ..Outcome::default()
         };
-        let r = stopped_report(&p, 1, "ledgerlog", 2, 2, &o);
+        let r = stopped_report(&p, 1, "ledgerlog", 2, 2, &o, false);
         assert!(r.starts_with("cancelled before statement 3 of 4"), "{r}");
         assert!(r.contains("committed: 2"), "{r}");
         assert!(r.contains("not run: the last 2"), "{r}");
