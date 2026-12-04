@@ -438,6 +438,11 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
     if lower.contains("u&\"") || lower.contains("u&'") {
         return Some("uses a unicode-escaped name or string, which pgman can't read");
     }
+    // Off, the server reads backslash escapes in '…' that this lexer
+    // doesn't, so a body's words would be read wrong from then on.
+    if lower.contains("standard_conforming_strings") || lower.contains("backslash_quote") {
+        return Some("changes how strings are read (standard_conforming_strings), which pgman reads as the server does by default");
+    }
     // Every literal's text, without its quotes: a body, however quoted.
     let literals: Vec<&str> = crate::safety::scan(stmt)
         .into_iter()
@@ -474,17 +479,64 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
     if calls_server_control(&named) || mentions_destructive_function(&named) {
         return Some(SERVER);
     }
-    let makes_code = t(0) == Some("do")
-        || (t(0) == Some("create") && code.iter().any(|w| w == "function" || w == "procedure"));
+    // A DO block, or CREATE [OR REPLACE] FUNCTION / PROCEDURE: code whose
+    // body is one of its literals.
+    let head: Vec<&str> = code
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !matches!(*w, "or" | "replace"))
+        .take(2)
+        .collect();
+    let makes_code =
+        t(0) == Some("do") || matches!(head.as_slice(), ["create", "function" | "procedure"]);
     if makes_code {
-        if let Some(pos) = code.iter().position(|w| w == "language") {
-            if !matches!(t(pos + 1), Some("plpgsql" | "sql")) {
-                return Some(
-                    "is code in a language other than PL/pgSQL or SQL, which pgman can't read",
-                );
-            }
+        // Each word after LANGUAGE (a column may be named language too):
+        // a known other language refuses, and so does a LANGUAGE clause
+        // naming neither PL/pgSQL nor SQL, or one this can't read.
+        let langs: Vec<&str> = code
+            .windows(2)
+            .filter(|w| w[0] == "language")
+            .map(|w| w[1].as_str())
+            .collect();
+        const OTHER: &[&str] = &[
+            "c",
+            "internal",
+            "plperl",
+            "plperlu",
+            "plpython3u",
+            "plpythonu",
+            "plpython2u",
+            "pltcl",
+            "pltclu",
+            "plv8",
+            "plsh",
+            "plr",
+            "pljava",
+            "pljavau",
+            "plluau",
+            "pllua",
+        ];
+        // `LANGUAGE 'plperl'` leaves LANGUAGE the DO block's last code word.
+        let unread = code.last().map(String::as_str) == Some("language");
+        if unread
+            || langs.iter().any(|l| OTHER.contains(l))
+            || (!langs.is_empty() && !langs.iter().any(|l| matches!(*l, "plpgsql" | "sql")))
+        {
+            return Some(
+                "is code in a language other than PL/pgSQL or SQL, which pgman can't read",
+            );
         }
-        // The body's own comments aren't code.
+        // An E'' string: the server decodes its escapes (\x70 for p),
+        // which this doesn't, so a body's words can't be read.
+        if crate::safety::scan(stmt)
+            .iter()
+            .any(|sp| sp.kind == SpanKind::EscapeString && stmt[sp.start..sp.end].contains('\\'))
+        {
+            return Some(
+                "has an E'' string with backslash escapes, which pgman doesn't decode; quote the body with $$",
+            );
+        }
+        // The body's own words: its comments taken out.
         let bodies: Vec<String> = literals
             .iter()
             .map(|l| crate::safety::strip_sql_comments(l))
@@ -497,6 +549,24 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
         }
         if body.iter().any(|w| w == "call") {
             return Some("CALLs a procedure from a DO or function body, which pgman can't read");
+        }
+        // Statements Postgres runs read-only that act on the server, as
+        // statements of the body (plpgsql runs COPY, LOAD, CHECKPOINT):
+        // the body's code, its own strings taken out.
+        let body_code: Vec<String> = literals
+            .iter()
+            .flat_map(|l| crate::safety::code_tokens(&crate::safety::strip_sql_comments(l)))
+            .collect();
+        if body_code
+            .iter()
+            .any(|w| matches!(w.as_str(), "copy" | "load" | "checkpoint"))
+            || body_code
+                .windows(2)
+                .any(|w| w[0] == "alter" && w[1] == "system")
+        {
+            return Some(
+                "runs COPY, LOAD, CHECKPOINT or ALTER SYSTEM in a DO or function body, which act on the server",
+            );
         }
     }
     None
@@ -920,6 +990,17 @@ mod tests {
             "LOAD 'auto_explain';\n",
             "COPY (SELECT 1) TO PROGRAM 'cat';\n",
             "COPY t FROM '/tmp/x';\n",
+            // Escapes the server decodes and this lexer wouldn't.
+            "DO E'BEGIN PERFORM \\x70g_terminate_backend(1); END';\n",
+            "DO E'BEGIN \\x45XECUTE ''select 1''; END';\n",
+            "SET standard_conforming_strings = off;\n",
+            "SELECT set_config('standard_conforming_strings', 'off', false);\n",
+            // Utility statements in a body.
+            "DO $$ BEGIN COPY (SELECT 1) TO PROGRAM 'cat'; END $$;\n",
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN LOAD 'x'; END $$;\n",
+            "DO $$ BEGIN CHECKPOINT; END $$;\n",
+            "DO LANGUAGE 'plperl' $$ 1; $$;\n",
+            "DO LANGUAGE e'plperl' $$ 1; $$;\n",
         ] {
             let e = lift(sql).unwrap_err();
             assert!(e.contains("A one-run lift doesn't answer it"), "{sql}: {e}");
@@ -938,8 +1019,13 @@ mod tests {
         for sql in [
             "DO $$ BEGIN -- do not EXECUTE twice\n UPDATE t SET a = 1 WHERE id = 1; END $$;\n",
             "INSERT INTO notes (body) VALUES ($$please execute the plan$$);\n",
+            // A column named language; a trigger's string saying execute.
+            "CREATE FUNCTION f() RETURNS TABLE(language text) LANGUAGE sql AS 'select 1';\n",
+            "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;\n",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.kind = 'execute') EXECUTE FUNCTION f();\n",
+            "DO $$ BEGIN RAISE NOTICE 'copy %', 1; END $$;\n",
         ] {
-            assert!(lift(sql).is_ok(), "{sql}");
+            assert!(lift(sql).is_ok(), "{sql}: {:?}", lift(sql).err());
         }
         // The session is writable for the run: turning read-only off in
         // it adds nothing.

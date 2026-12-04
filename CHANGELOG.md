@@ -23,9 +23,11 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   `run` is for. Every body and string in a script is now read for the
   functions that act on the server, however it is quoted, and those are
   never lifted; nor are `ALTER SYSTEM`, `CHECKPOINT`, `LOAD`, `COPY`,
-  `CALL`, a unicode-escaped name, or, in a `DO` block or a function the
-  script creates, another language than PL/pgSQL or SQL, or `EXECUTE` or
-  `CALL` in its body.
+  `CALL`, a unicode-escaped name, a change to
+  `standard_conforming_strings`, or, in a `DO` block or a function the
+  script creates, another language than PL/pgSQL or SQL, an `E''` string
+  with backslash escapes, or `EXECUTE`, `CALL`, `COPY`, `LOAD`,
+  `CHECKPOINT` or `ALTER SYSTEM` in its body.
 
 ## [0.5.6] — 2026-12-04
 

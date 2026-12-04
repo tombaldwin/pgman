@@ -59,9 +59,11 @@ a read-only session: a function that acts on the server (sessions,
 settings, files, replication, or one that runs a query given as text),
 called in the script or named in any string or body in it, however
 quoted; `ALTER SYSTEM`, `CHECKPOINT`, `LOAD` and `COPY`; `CALL`; a
-unicode-escaped name; and in a `DO` block or a function the script
-creates, a language other than PL/pgSQL or SQL, or `EXECUTE` or `CALL`
-in its body. A `DO` block that counts, checks and changes rows is lifted
+unicode-escaped name; changing `standard_conforming_strings`; and in a
+`DO` block or a function the script creates, a language other than
+PL/pgSQL or SQL, an `E''` string with backslash escapes (quote the body
+with `$$`), or `EXECUTE`, `CALL`, `COPY`, `LOAD`, `CHECKPOINT` or
+`ALTER SYSTEM` in its body. A `DO` block that counts, checks and changes rows is lifted
 like any other statement. Otherwise a lift lets the script do whatever
 the database role may (`SET ROLE`, `SET session_replication_role`
 included), as running it with `read_only = false` would.
