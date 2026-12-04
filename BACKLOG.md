@@ -7,6 +7,12 @@ window: PLAN.md — an item lives in exactly one of the two.
 
 ### MCP run — follow-ups (2026-12-04)
 
+- **A partial project `[safety.default.guards]` block makes the project
+  default read-only.** `ProjectSafety.default` deserialises into a
+  `SafetyProfile` whose default is `read_only = true`, so a project that
+  only sets a guard there keeps every database read-only, which no lift
+  answers (found by the second Fable review of `run`'s lift). Pre-existing
+  merge semantics; a project block should only tighten what it names.
 - **A script's notices are queued unbounded while one statement runs.**
   `run` keeps 200 and counts the rest, but a `DO` loop that raises a
   notice per row queues them all in memory until the statement ends.

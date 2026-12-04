@@ -303,7 +303,7 @@ pub fn read_file(
             let warnings = match git_out(&top, &["branch", "-r", "--contains", &sha]) {
                 Ok(b) if !b.trim().is_empty() => Vec::new(),
                 Ok(_) => vec![format!(
-                    "{} is on no remote branch: committed here, maybe never pushed or reviewed",
+                    "{} is on no remote-tracking branch: committed here, maybe never pushed or reviewed",
                     short_sha(&sha)
                 )],
                 Err(_) => vec![format!(
@@ -1098,7 +1098,7 @@ mod tests {
         let f = read_file(&root, "db/patches/fix.sql", Some("main"), 1024).unwrap();
         assert_eq!(f.text, "select 1;\n");
         assert!(
-            f.warnings[0].contains("is on no remote branch"),
+            f.warnings[0].contains("is on no remote-tracking branch"),
             "{:?}",
             f.warnings
         );
