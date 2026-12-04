@@ -14466,6 +14466,37 @@ fn mcp_run_lifts_read_only_for_one_run_on_the_typed_name() {
         1
     );
 
+    // An asserting DO block, the script run is for, is lifted too.
+    std::fs::write(
+        home.join("do.sql"),
+        format!(
+            "BEGIN;\nDO $$\nDECLARE n int;\nBEGIN\n  INSERT INTO {t} VALUES (5);\n  \
+             GET DIAGNOSTICS n = ROW_COUNT;\n  IF n <> 1 THEN RAISE EXCEPTION 'expected 1, got %', n; END IF;\n  \
+             RAISE NOTICE 'inserted %', n;\nEND $$;\nCOMMIT;\n"
+        ),
+    )
+    .unwrap();
+    let (text, is_error, asked) = s.call_tool(
+        5,
+        "run",
+        at("do.sql"),
+        serde_json::json!({"action": "accept", "content": {"environment": "it-dev"}}),
+    );
+    assert!(
+        asked
+            .unwrap()
+            .contains("pgman_test is read-only in safety.toml"),
+        "the lift is offered"
+    );
+    assert!(!is_error, "{text}");
+    assert!(text.contains("inserted 1"), "{text}");
+    assert_eq!(
+        on("pgman_test", &format!("SELECT 1 FROM {t} WHERE id = 5"))
+            .unwrap()
+            .len(),
+        1
+    );
+
     let (text, is_error, asked) = s.call_tool(4, "run", at("long.sql"), serde_json::json!({}));
     assert!(asked.is_none(), "a cut script isn't offered for a lift");
     assert!(

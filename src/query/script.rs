@@ -359,19 +359,19 @@ pub fn plan_lifting(
     for seg in &mut p.segments {
         let db = seg.database.clone();
         if safety.profile_for(&db).read_only {
-            // What a read-only session refuses as itself, never as a
-            // setting: a lift of read-only doesn't answer it, as for
-            // execute.
-            if let Some(stmt) = seg.statements.iter().find(|s| {
-                crate::safety::calls_server_control(s)
-                    || crate::safety::mentions_destructive_function(s)
-                    || crate::safety::attempts_read_only_escape(s)
-            }) {
+            // A function that acts on the server, which Postgres runs
+            // even read-only, isn't what lifting read-only means: never
+            // lifted, as execute never runs one. (Turning the read-only
+            // setting off inside the script adds nothing: the lift opens
+            // the session writable for this run.)
+            if let Some((stmt, why)) = seg
+                .statements
+                .iter()
+                .find_map(|s| acts_on_server(s).map(|why| (s, why)))
+            {
                 return Err(format!(
                     "{refused}. A one-run lift doesn't answer it: on {db}, which safety.toml keeps \
-                     read-only, the script calls a function that acts on the server (sessions, \
-                     settings, files, replication, WAL or statistics) or lifts the read-only setting \
-                     itself (statement: {})",
+                     read-only, the script {why} (statement: {})",
                     crate::batch::terminal_safe(&one_line(stmt, 120))
                 ));
             }
@@ -400,6 +400,48 @@ pub fn plan_lifting(
         return Err(refused);
     }
     Ok((p, lifted))
+}
+
+/// Why `stmt` may act on the server in a way a lift of read-only must
+/// not answer, if it may: a server-control or file / session function
+/// called in its code; one named anywhere in a dollar-quoted body (a DO
+/// block's, which this lexer otherwise can't see into: its words are
+/// read, strings and comments included, which can only over-match);
+/// dynamic SQL (`EXECUTE`) in such a body, which can't be read at all;
+/// or a `CALL`, whose procedure's body isn't in the script. Pure.
+pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
+    use crate::safety::{calls_server_control, mentions_destructive_function};
+    if calls_server_control(stmt) || mentions_destructive_function(stmt) {
+        return Some(
+            "calls a function that acts on the server (sessions, settings, files, replication, WAL or statistics)",
+        );
+    }
+    let first = crate::safety::code_tokens(&crate::safety::strip_sql_comments(stmt));
+    if first.first().is_some_and(|t| t == "call") {
+        return Some("CALLs a procedure, whose body pgman can't read");
+    }
+    let words: Vec<String> = crate::safety::scan(stmt)
+        .into_iter()
+        .filter(|sp| sp.kind == crate::safety::SpanKind::DollarQuoted)
+        .flat_map(|sp| {
+            stmt[sp.start..sp.end]
+                // Not `$`: rejoined, `$$` would quote the words again.
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let body = words.join(" ");
+    if calls_server_control(&body) || mentions_destructive_function(&body) {
+        return Some(
+            "names a function that acts on the server (sessions, settings, files, replication, WAL or statistics) in a DO or function body",
+        );
+    }
+    if words.iter().any(|w| w == "execute") {
+        return Some("runs dynamic SQL (EXECUTE) in a DO or function body, which pgman can't read");
+    }
+    None
 }
 
 /// `s` on one line, cut at `max` characters. Pure.
@@ -801,11 +843,27 @@ mod tests {
             "SELECT pg_terminate_backend(1);\n",
             "SELECT pg_promote();\n",
             "DO $$ BEGIN PERFORM pg_reload_conf(); END $$;\n",
-            "SET default_transaction_read_only = off;\ninsert into t values (1);\n",
+            "DO $b$ BEGIN PERFORM PG_TERMINATE_BACKEND(1); END $b$;\n",
+            "DO $$ BEGIN EXECUTE 'select 1'; END $$;\n",
+            "CALL fix_things();\n",
         ] {
             let e = lift(sql).unwrap_err();
             assert!(e.contains("A one-run lift doesn't answer it"), "{sql}: {e}");
         }
+        // An asserting DO block, the script this is for, is lifted.
+        let (_, lifted) = lift(
+            "BEGIN;\nDO $$\nDECLARE n int;\nBEGIN\n  SELECT count(*) INTO n FROM t; -- check\n  \
+             IF n <> 1 THEN RAISE EXCEPTION 'expected 1, got %', n; END IF;\n  \
+             DELETE FROM t USING u WHERE t.id = u.id;\n  GET DIAGNOSTICS n = ROW_COUNT;\n  \
+             RAISE NOTICE 'deleted %', n;\nEND $$;\nCOMMIT;\n",
+        )
+        .unwrap();
+        assert_eq!(lifted, ["ledger is read-only in safety.toml"]);
+        // The session is writable for the run: turning read-only off in
+        // it adds nothing.
+        assert!(
+            lift("SET default_transaction_read_only = off;\ninsert into t values (1);\n").is_ok()
+        );
         // What no setting answers is refused as itself.
         assert!(lift("BEGIN;\nupdate t set a = 1 where id = 1;\n")
             .unwrap_err()

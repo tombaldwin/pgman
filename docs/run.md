@@ -55,8 +55,10 @@ a warning naming each, and typing the target's name lifts them for this
 one run. `safety.toml` stays as it is, and `--yes` doesn't answer it.
 What the project's `.pgman/pgman.toml` `[safety]` refuses is never
 lifted, and nor, on a read-only database, is a call to a function that
-acts on the server (sessions, settings, files, replication) or a
-statement that turns the read-only setting off.
+acts on the server (sessions, settings, files, replication), whether in
+the script's own SQL or named in a `DO` block's body, dynamic SQL
+(`EXECUTE`) in a `DO` body, or a `CALL`. A `DO` block that counts, checks
+and changes rows is lifted like any other statement.
 
 ## While it runs
 

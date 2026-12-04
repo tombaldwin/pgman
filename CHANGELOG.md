@@ -6,6 +6,15 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `pgman run` and MCP `run`: a script with a `DO` block can be lifted on
+  a database `safety.toml` keeps read-only, on the typed name. 0.5.6
+  refused every `DO` block there, which ruled out the asserting scripts
+  `run` is for. A `DO` body is now read for the functions that act on
+  the server, which are never lifted; dynamic SQL (`EXECUTE`) in one, and
+  `CALL`, still aren't.
+
 ## [0.5.6] — 2026-12-04
 
 ### Added
