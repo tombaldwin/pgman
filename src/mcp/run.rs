@@ -124,7 +124,7 @@ pub fn run_request(
     dry: bool,
     limits: &str,
 ) -> (String, Value) {
-    let place = p.base.describe();
+    let place = format!("{} ({})", p.place(), p.endpoints().join(", then "));
     let mut message = if dry {
         format!(
             "DRY-RUN {} on {place}: every statement runs, in one transaction that is then rolled \
@@ -253,7 +253,8 @@ pub fn render_run(
         })
         .collect();
     json!({
-        "target": p.base.describe(),
+        "target": p.place(),
+        "endpoints": p.endpoints(),
         "environment": p.base.environment,
         "database": p.base.database,
         "source": file.describe(),
@@ -378,7 +379,7 @@ impl Server {
         let answer = self.elicit(&message, schema).await?;
         let source = file.describe();
         if let Err(why) = run_confirmed(&p, &file.text, &answer) {
-            tracing::info!(target: "pgman::run", place = %p.base.describe(), source = %source, why = ?why, "script not confirmed");
+            tracing::info!(target: "pgman::run", place = %p.place(), endpoints = ?p.endpoints(), source = %source, why = ?why, "script not confirmed");
             if refused_outright(&answer) {
                 self.remember_run_decline(&endpoint);
                 return Err(format!(
@@ -486,7 +487,9 @@ mod tests {
         let text = "BEGIN;\nupdate t set a = 1 where id = 1;\nCOMMIT;\n";
         let (m, schema) = run_request(&prepared(false), &file(text), false, "LIMITS");
         assert!(
-            m.starts_with("Run fixes/APP-101.sql at demo-12 (5a17c0de2) ONCE on "),
+            m.starts_with(
+                "Run fixes/APP-101.sql at demo-12 (5a17c0de2) ONCE on ledger on localhost:5432 (postgres://u@localhost:5432/ledger)"
+            ),
             "{m}"
         );
         assert!(m.contains("NOTE: a note"), "{m}");

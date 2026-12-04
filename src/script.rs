@@ -289,6 +289,28 @@ impl Prepared {
         }
     }
 
+    /// Where it runs, for people: `staging app-db/ledger`, or
+    /// `ledger on app-db` outside an environment.
+    pub fn place(&self) -> String {
+        match &self.base.environment {
+            Some(env) => format!("{env} {}/{}", self.base.server, self.base.database),
+            None => self.base.describe(),
+        }
+    }
+
+    /// Each connection it makes, as `user@host:port/database` (never a
+    /// password), in order, once each.
+    pub fn endpoints(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in &self.targets {
+            let e = crate::inventory::execute::endpoint(t);
+            if !out.contains(&e) {
+                out.push(e);
+            }
+        }
+        out
+    }
+
     /// The warning a confirmation that lifts safety.toml opens with,
     /// when it does. Pure.
     pub fn lift_warning(&self) -> Option<String> {
@@ -545,15 +567,15 @@ pub fn audit_confirmed(p: &Prepared, source: &str, dry: bool, how: &str, who: &s
         .iter()
         .map(|s| s.database.as_str())
         .collect();
-    tracing::info!(target: "pgman::run", place = %p.base.describe(), databases = ?databases, source = %source, statements = p.plan.statements(), protected = p.protected.is_some(), lifted = ?p.lifted, dry, confirmed = how, by = %who, os_user = %std::env::var("USER").unwrap_or_default(), "script confirmed");
+    tracing::info!(target: "pgman::run", place = %p.place(), endpoints = ?p.endpoints(), databases = ?databases, source = %source, statements = p.plan.statements(), protected = p.protected.is_some(), lifted = ?p.lifted, dry, confirmed = how, by = %who, os_user = %std::env::var("USER").unwrap_or_default(), "script confirmed");
 }
 
 /// The audit line for what a confirmed script did.
 pub fn audit_outcome(p: &Prepared, source: &str, r: &Report) {
     if r.ok {
-        tracing::info!(target: "pgman::run", place = %p.base.describe(), source = %source, dry = r.dry, summary = ?r.summary, "script ran");
+        tracing::info!(target: "pgman::run", place = %p.place(), endpoints = ?p.endpoints(), source = %source, dry = r.dry, summary = ?r.summary, "script ran");
     } else {
-        tracing::warn!(target: "pgman::run", place = %p.base.describe(), source = %source, dry = r.dry, summary = ?r.summary, "script stopped");
+        tracing::warn!(target: "pgman::run", place = %p.place(), endpoints = ?p.endpoints(), source = %source, dry = r.dry, summary = ?r.summary, "script stopped");
     }
 }
 

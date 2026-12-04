@@ -14518,6 +14518,12 @@ fn mcp_run_reads_a_protected_databases_script_at_a_ref_and_wants_the_name() {
     );
     let message = asked.unwrap();
     assert!(message.contains("fixes/APP-101.sql at main ("), "{message}");
+    assert!(
+        message.contains(
+            " ONCE on it-prod local/pgman_test (postgres://pgman_test@127.0.0.1:55432/pgman_test)"
+        ),
+        "the environment and where it connects: {message}"
+    );
     assert!(message.contains("Type it-prod to confirm"), "{message}");
     assert!(
         message.contains("'committed'") && !message.contains("'edited'"),
