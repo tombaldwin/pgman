@@ -20,14 +20,14 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 - `pgman run` and MCP `run`: a script with a `DO` block can be lifted on
   a database `safety.toml` keeps read-only, on the typed name. 0.5.6
   refused every `DO` block there, which ruled out the asserting scripts
-  `run` is for. Every body and string in a script is now read for the
-  functions that act on the server, however it is quoted, and those are
-  never lifted; nor are `ALTER SYSTEM`, `CHECKPOINT`, `LOAD`, `COPY`,
-  `CALL`, a unicode-escaped name, a change to
-  `standard_conforming_strings`, or, in a `DO` block or a function the
-  script creates, another language than PL/pgSQL or SQL, an `E''` string
-  with backslash escapes, `EXECUTE`, `CALL`, `COPY`, `LOAD`,
-  `CHECKPOINT` or `ALTER SYSTEM` in its body, or code defined inside it.
+  `run` is for. A `DO` body is lifted when it is quoted with `$$`, is
+  PL/pgSQL, and starts each statement with a query, DML or PL/pgSQL's
+  own statements (`IF`, `RAISE`, `GET DIAGNOSTICS`, `PERFORM`,
+  assignments, loops); anything else in it refuses the lift. Every
+  string and body is read for the functions that act on the server,
+  which are never lifted; nor are `ALTER SYSTEM`, `CHECKPOINT`, `LOAD`,
+  `COPY`, `CALL`, a unicode-escaped name, a change to
+  `standard_conforming_strings`, or a function the script creates.
 
 ## [0.5.6] — 2026-12-04
 

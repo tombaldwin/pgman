@@ -490,6 +490,23 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
     let makes_code =
         t(0) == Some("do") || matches!(head.as_slice(), ["create", "function" | "procedure"]);
     if makes_code {
+        // A function the script creates runs later, from anything that
+        // calls it: a lift doesn't vouch for its body.
+        if t(0) == Some("create") {
+            return Some(
+                "creates a function or procedure, which a one-run lift doesn't vouch for; create it beforehand",
+            );
+        }
+        // A DO block's body is read below; one not quoted with $$ isn't
+        // read as code.
+        if crate::safety::scan(stmt)
+            .iter()
+            .any(|sp| matches!(sp.kind, SpanKind::String | SpanKind::EscapeString))
+        {
+            return Some(
+                "is a DO block whose body isn't quoted with $$, which pgman doesn't read as code",
+            );
+        }
         // Each word after LANGUAGE (a column may be named language too):
         // a known other language refuses, and so does a LANGUAGE clause
         // naming neither PL/pgSQL nor SQL, or one this can't read.
@@ -608,6 +625,70 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
             return Some(
                 "runs COPY, LOAD, CHECKPOINT or ALTER SYSTEM in a DO or function body, which act on the server",
             );
+        }
+        // What may start a statement in the body: queries and DML, and
+        // PL/pgSQL's own statements (IF, RAISE, GET DIAGNOSTICS, PERFORM,
+        // assignments, loops), whose words aren't SQL statement words.
+        // Any other SQL statement refuses the lift.
+        if let Some(word) = literals.iter().find_map(|l| refused_body_statement(l)) {
+            return Some(match word {
+                _ if word.is_empty() => "has a DO body pgman can't split into statements",
+                _ => "starts a statement in its DO body that isn't a query, DML or PL/pgSQL flow (only SELECT, INSERT, UPDATE, DELETE, MERGE, WITH, VALUES, TABLE, IF, RAISE, GET DIAGNOSTICS, PERFORM, assignments and loops are lifted)",
+            });
+        }
+    }
+    None
+}
+
+/// SQL statement words a DO body may start a statement with under a
+/// lift: queries and DML, and the block words PL/pgSQL shares with SQL.
+const BODY_STATEMENTS: &[&str] = &[
+    "select", "insert", "update", "delete", "merge", "with", "values", "table", "begin", "end",
+    "declare",
+];
+
+/// The first SQL statement word in `body` (a PL/pgSQL block) that
+/// starts a statement and isn't in [`BODY_STATEMENTS`], if any: at the
+/// start of each `;`-separated piece and after THEN, ELSE, LOOP, BEGIN
+/// and EXCEPTION. Strings, quoted bodies and comments aren't read.
+/// PL/pgSQL's own statements (RAISE, PERFORM, GET, IF, assignments…)
+/// aren't SQL statement words, so pass. Pure.
+fn refused_body_statement(body: &str) -> Option<String> {
+    let mut piece: Vec<String> = Vec::new();
+    let mut pieces: Vec<Vec<String>> = Vec::new();
+    for sp in crate::safety::scan(body) {
+        if sp.kind != crate::safety::SpanKind::Code {
+            continue;
+        }
+        let text = &body[sp.start..sp.end];
+        for (n, part) in text.split(';').enumerate() {
+            if n > 0 {
+                pieces.push(std::mem::take(&mut piece));
+            }
+            piece.extend(
+                part.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_ascii_lowercase),
+            );
+        }
+    }
+    pieces.push(piece);
+    for toks in &pieces {
+        let starts = std::iter::once(0).chain(
+            toks.iter()
+                .enumerate()
+                .filter(|(_, w)| {
+                    matches!(w.as_str(), "then" | "else" | "loop" | "begin" | "exception")
+                })
+                .map(|(i, _)| i + 1),
+        );
+        for i in starts {
+            let Some(w) = toks.get(i) else { continue };
+            if crate::safety::STATEMENT_KEYWORDS.contains(&w.as_str())
+                && !BODY_STATEMENTS.contains(&w.as_str())
+            {
+                return Some(w.clone());
+            }
         }
     }
     None
@@ -1047,6 +1128,15 @@ mod tests {
             "DO $$ BEGIN CREATE FUNCTION g() RETURNS void LANGUAGE plperlu AS $x$ system('id'); $x$; PERFORM g(); END $$;\n",
             "DO $$ BEGIN CREATE FUNCTION g() RETURNS void LANGUAGE plpgsql AS 'BEGIN COPY t TO PROGRAM ''cat''; END'; PERFORM g(); END $$;\n",
             "DO $a$ BEGIN PERFORM 1; $b$ x $b$; END $a$;\n",
+            // The allowlist: any other SQL statement in a body.
+            "DO $$ BEGIN SET ROLE postgres; END $$;\n",
+            "DO $$ BEGIN TRUNCATE t; END $$;\n",
+            "DO $$ BEGIN IF true THEN GRANT ALL ON t TO PUBLIC; END IF; END $$;\n",
+            "DO $$ BEGIN NOTIFY ch; END $$;\n",
+            "DO $$ BEGIN COMMIT; END $$;\n",
+            "DO $$ BEGIN PERFORM 1; EXCEPTION WHEN others THEN LOCK TABLE t; END $$;\n",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ select 1 $$;\n",
+            "DO 'BEGIN PERFORM 1; END';\n",
         ] {
             let e = lift(sql).unwrap_err();
             assert!(e.contains("A one-run lift doesn't answer it"), "{sql}: {e}");
@@ -1065,13 +1155,18 @@ mod tests {
         for sql in [
             "DO $$ BEGIN -- do not EXECUTE twice\n UPDATE t SET a = 1 WHERE id = 1; END $$;\n",
             "INSERT INTO notes (body) VALUES ($$please execute the plan$$);\n",
-            // A column named language; a trigger's string saying execute.
-            "CREATE FUNCTION f() RETURNS TABLE(language text) LANGUAGE sql AS 'select 1';\n",
-            "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;\n",
+            // A trigger's string saying execute.
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.kind = 'execute') EXECUTE FUNCTION f();\n",
             "DO $$ BEGIN RAISE NOTICE 'copy %', 1; END $$;\n",
-            // A temp table made in a body, a column named language.
-            "DO $$ BEGIN CREATE TEMP TABLE w (language text, function text); END $$;\n",
+            // The statements an asserting fix is made of.
+            "DO $$\nDECLARE n int := 0;\n  total int;\nBEGIN\n  total := 0;\n  \
+             <<outer>> FOR r IN SELECT id FROM t LOOP\n    UPDATE t SET comment = 'x' WHERE id = r.id;\n    \
+             GET DIAGNOSTICS n = ROW_COUNT;\n    total := total + n;\n  END LOOP;\n  \
+             WITH d AS (DELETE FROM u WHERE id = 1 RETURNING id) SELECT count(*) INTO n FROM d;\n  \
+             INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET comment = 'y';\n  \
+             IF total <> 1 THEN RAISE EXCEPTION 'expected 1, got %', total;\n  \
+             ELSIF total = 1 THEN RAISE NOTICE 'ok';\n  ELSE NULL;\n  END IF;\n  \
+             ASSERT total = 1;\n  PERFORM 1;\nEXCEPTION WHEN others THEN RAISE;\nEND $$;\n",
         ] {
             assert!(lift(sql).is_ok(), "{sql}: {:?}", lift(sql).err());
         }

@@ -57,17 +57,19 @@ What the project's `.pgman/pgman.toml` `[safety]` refuses is never
 lifted. Nor, on a read-only database, is anything Postgres runs even in
 a read-only session: a function that acts on the server (sessions,
 settings, files, replication, or one that runs a query given as text),
-called in the script or named in any string or body in it, however
-quoted; `ALTER SYSTEM`, `CHECKPOINT`, `LOAD` and `COPY`; `CALL`; a
-unicode-escaped name; changing `standard_conforming_strings`; and in a
-`DO` block or a function the script creates, a language other than
-PL/pgSQL or SQL, an `E''` string with backslash escapes (quote the body
-with `$$`), or `EXECUTE`, `CALL`, `COPY`, `LOAD`, `CHECKPOINT` or
-`ALTER SYSTEM` in its body, or code defined inside its body (a
-function, trigger or rule of its own, or a body quoted inside it). A `DO` block that counts, checks and changes rows is lifted
-like any other statement. Otherwise a lift lets the script do whatever
-the database role may (`SET ROLE`, `SET session_replication_role`
-included), as running it with `read_only = false` would.
+called in the script or named in any string or body in it; `ALTER
+SYSTEM`, `CHECKPOINT`, `LOAD` and `COPY`; `CALL`; a unicode-escaped
+name; or a change to `standard_conforming_strings`. A function or
+procedure the script creates isn't lifted (create it beforehand). A
+`DO` block is lifted when its body is quoted with `$$`, is PL/pgSQL,
+and starts each statement with a query or DML (`SELECT`, `INSERT`,
+`UPDATE`, `DELETE`, `MERGE`, `WITH`, `VALUES`, `TABLE`) or PL/pgSQL's
+own statements (`IF`, `RAISE`, `GET DIAGNOSTICS`, `PERFORM`, `ASSERT`,
+assignments, loops); anything else in it (`EXECUTE`, `SET`, `GRANT`,
+`COMMIT`, code defined inside it…) refuses the lift. Otherwise a lift
+lets the script do whatever the database role may (`SET ROLE`,
+`SET session_replication_role` included), as running it with
+`read_only = false` would.
 
 ## While it runs
 
