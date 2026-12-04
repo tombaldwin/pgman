@@ -195,6 +195,18 @@ pub fn run_request(
     (message, schema)
 }
 
+/// Every database a run of `p` connects to, and the one it names: a
+/// decline for any of them answers a question about `p`, and one for
+/// `p` is kept for each. Pure.
+fn touched(p: &crate::script::Prepared) -> Vec<String> {
+    let mut out = p.endpoints();
+    let named = crate::inventory::execute::endpoint(&p.base);
+    if !out.contains(&named) {
+        out.push(named);
+    }
+    out
+}
+
 /// The name the operator types, when one is: for a protected target,
 /// a run that lifts safety.toml, or a script `cut`. Pure.
 fn typed_name(p: &crate::script::Prepared, cut: bool) -> Option<String> {
@@ -341,7 +353,8 @@ impl Server {
         )
         .await?;
         let endpoint = crate::inventory::execute::endpoint(&p.base);
-        if self.run_declined(&endpoint) {
+        let touched = touched(&p);
+        if touched.iter().any(|e| self.run_declined(e)) {
             return Err(
                 "the operator declined a script for that database earlier in this session; nothing asked, nothing run (they can run it themselves with pgman run, or restart the MCP server)".to_string()
             );
@@ -381,7 +394,9 @@ impl Server {
         if let Err(why) = run_confirmed(&p, &file.text, &answer) {
             tracing::info!(target: "pgman::run", place = %p.place(), endpoints = ?p.endpoints(), source = %source, why = ?why, "script not confirmed");
             if refused_outright(&answer) {
-                self.remember_run_decline(&endpoint);
+                for e in &touched {
+                    self.remember_run_decline(e);
+                }
                 return Err(format!(
                     "nothing run: {why}. That answer is final: don't call run again for that database unless the operator asks"
                 ));
@@ -403,6 +418,7 @@ impl Server {
         .map_err(|e| format!("nothing run: checked again after the answer, {e}"))?;
         if again.plan != p.plan
             || crate::inventory::execute::endpoint(&again.base) != endpoint
+            || again.endpoints() != p.endpoints()
             || again.protected != p.protected
             || again.lifted != p.lifted
         {
@@ -537,6 +553,21 @@ mod tests {
             &accept(json!({"environment": "ledger"}))
         )
         .is_ok());
+    }
+
+    #[test]
+    fn a_decline_covers_each_database_a_script_reaches() {
+        let mut p = prepared(false);
+        let log = crate::inventory::target::from_url("postgres://u@localhost/ledgerlog").unwrap();
+        // Its first part empty: only the \c database is connected to.
+        p.targets = vec![log];
+        assert_eq!(
+            touched(&p),
+            [
+                "postgres://u@localhost:5432/ledgerlog",
+                "postgres://u@localhost:5432/ledger"
+            ]
+        );
     }
 
     #[test]

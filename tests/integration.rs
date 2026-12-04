@@ -14327,6 +14327,15 @@ fn mcp_run_shows_the_script_runs_it_once_confirmed_and_returns_its_notices() {
         is_error && text.contains("declined a script for that database"),
         "{text}"
     );
+    // The same database named another way (a connection) is the same
+    // answer.
+    let via = serde_json::json!({"connection": "solo", "path": "fix.sql"});
+    let (text, is_error, asked) = s.call_tool(12, "run", via, serde_json::json!({}));
+    assert!(asked.is_none(), "a decline is final however it is named");
+    assert!(
+        is_error && text.contains("declined a script for that database"),
+        "{text}"
+    );
     s.finish();
     let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }
