@@ -14271,7 +14271,7 @@ fn mcp_run_shows_the_script_runs_it_once_confirmed_and_returns_its_notices() {
             6,
             "hidden.sql",
             Some(format!("UPDATE {t} SET value = 'q' WHERE id = 2;\x1b[1A\n")),
-            "could make what the operator is shown differ",
+            "what the operator is shown could differ from what runs",
         ),
         (
             7,
