@@ -341,10 +341,15 @@ pub fn read_file(
                         .strip_prefix(&top)
                         .ok()
                         .map(|p| p.to_string_lossy().into_owned());
-                    match inside.map(|p| git_out(&top, &["status", "--porcelain", "--", &p])) {
-                        Some(Ok(st)) if st.trim().is_empty() => Vec::new(),
-                        Some(Ok(_)) => vec![format!(
+                    // Byte for byte with HEAD's blob, not `git status`,
+                    // which may run a clean filter the repository sets.
+                    match inside.map(|p| committed_blob(&top, &p)) {
+                        Some(Ok(Some(b))) if b == text.as_bytes() => Vec::new(),
+                        Some(Ok(Some(_))) => vec![format!(
                             "{path} has changes not committed: what runs is the file as it is now"
+                        )],
+                        Some(Ok(None)) => vec![format!(
+                            "{path} isn't committed: what runs is the file as it is now"
                         )],
                         _ => vec![format!(
                             "git couldn't say whether {path} has changes not committed"
@@ -362,6 +367,26 @@ pub fn read_file(
             })
         }
     }
+}
+
+/// The bytes of the plain file at `rel` (from the top of the repository
+/// at `top`) in HEAD; `None` when HEAD has none there. ls-tree and
+/// cat-file only: no filter runs. Blocking.
+fn committed_blob(top: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let out = crate::util::git()
+        .arg("-C")
+        .arg(top)
+        .args(["ls-tree", "-z", "HEAD", "--", rel])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let entry = match parse_ls_tree(&out.stdout, "")?.as_slice() {
+        [e] if e.name == rel && e.kind == "blob" => e.clone(),
+        _ => return Ok(None),
+    };
+    Ok(cat_blobs(top, std::slice::from_ref(&entry))?.pop())
 }
 
 fn display_prefix(prefix: &str) -> &str {
@@ -1048,6 +1073,28 @@ mod tests {
 
     fn write(root: &Path, name: &str, text: &str) {
         std::fs::write(root.join("db/patches").join(name), text).unwrap();
+    }
+
+    #[test]
+    fn a_working_tree_script_is_compared_with_head_and_no_filter_runs() {
+        let Some(root) = repo("readfile") else { return };
+        write(&root, "fix.sql", "select 1;\n");
+        assert!(git(&root, &["add", "."]));
+        assert!(git(&root, &["commit", "-q", "-m", "first"]));
+        // A clean filter the repository sets, which `git status` would run.
+        std::fs::write(root.join(".gitattributes"), "*.sql filter=probe\n").unwrap();
+        assert!(git(
+            &root,
+            &["config", "filter.probe.clean", "touch MARK; cat"]
+        ));
+        let read = |p: &str| read_file(&root, p, None, 1024).unwrap().warnings;
+        assert!(read("db/patches/fix.sql").is_empty());
+        write(&root, "fix.sql", "select 2;\n");
+        assert!(read("db/patches/fix.sql")[0].contains("has changes not committed"));
+        write(&root, "new.sql", "select 3;\n");
+        assert!(read("db/patches/new.sql")[0].contains("isn't committed"));
+        assert!(!root.join("MARK").exists(), "a filter ran");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
