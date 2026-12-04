@@ -403,43 +403,101 @@ pub fn plan_lifting(
 }
 
 /// Why `stmt` may act on the server in a way a lift of read-only must
-/// not answer, if it may: a server-control or file / session function
-/// called in its code; one named anywhere in a dollar-quoted body (a DO
-/// block's, which this lexer otherwise can't see into: its words are
-/// read, strings and comments included, which can only over-match);
-/// dynamic SQL (`EXECUTE`) in such a body, which can't be read at all;
-/// or a `CALL`, whose procedure's body isn't in the script. Pure.
+/// not answer, if it may. Postgres runs these even read-only, so lifting
+/// read-only isn't what lets them through, and a lift never does:
+/// - a server-control, session, file or SQL-text function
+///   (`safety::calls_server_control`, `mentions_destructive_function`)
+///   called in its code, or named in any literal or body in it (a DO
+///   block's, a function's, quoted however: their words are read,
+///   comments included, which can only over-match);
+/// - ALTER SYSTEM, CHECKPOINT, LOAD, and COPY (to or from a server file
+///   or program; the client's STDIN/STDOUT is refused before);
+/// - a `CALL`, whose procedure's body isn't in the script;
+/// - a unicode-escaped name or string anywhere, which can't be read;
+/// - in a DO block or a CREATE FUNCTION/PROCEDURE: a language other than
+///   PL/pgSQL or SQL, or dynamic SQL (`EXECUTE`) or `CALL` in its body.
+///
+/// Pure.
 pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
-    use crate::safety::{calls_server_control, mentions_destructive_function};
+    use crate::safety::{calls_server_control, mentions_destructive_function, SpanKind};
+    const SERVER: &str = "calls a function that acts on the server (sessions, settings, files, replication, WAL, statistics, or a query given as text)";
+    let code = crate::safety::code_tokens(&crate::safety::strip_sql_comments(stmt));
+    let t = |i: usize| code.get(i).map(String::as_str);
     if calls_server_control(stmt) || mentions_destructive_function(stmt) {
-        return Some(
-            "calls a function that acts on the server (sessions, settings, files, replication, WAL or statistics)",
-        );
+        return Some(SERVER);
     }
-    let first = crate::safety::code_tokens(&crate::safety::strip_sql_comments(stmt));
-    if first.first().is_some_and(|t| t == "call") {
-        return Some("CALLs a procedure, whose body pgman can't read");
+    match (t(0), t(1)) {
+        (Some("alter"), Some("system")) | (Some("checkpoint"), _) | (Some("load"), _) => {
+            return Some("is ALTER SYSTEM, CHECKPOINT or LOAD, which act on the server")
+        }
+        (Some("copy"), _) => return Some("is COPY, to or from a file or program on the server"),
+        (Some("call"), _) => return Some("CALLs a procedure, whose body pgman can't read"),
+        _ => {}
     }
-    let words: Vec<String> = crate::safety::scan(stmt)
+    let lower = stmt.to_ascii_lowercase();
+    if lower.contains("u&\"") || lower.contains("u&'") {
+        return Some("uses a unicode-escaped name or string, which pgman can't read");
+    }
+    // Every literal's text, without its quotes: a body, however quoted.
+    let literals: Vec<&str> = crate::safety::scan(stmt)
         .into_iter()
-        .filter(|sp| sp.kind == crate::safety::SpanKind::DollarQuoted)
-        .flat_map(|sp| {
-            stmt[sp.start..sp.end]
-                // Not `$`: rejoined, `$$` would quote the words again.
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .filter(|w| !w.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect::<Vec<_>>()
+        .filter_map(|sp| {
+            let text = &stmt[sp.start..sp.end];
+            match sp.kind {
+                SpanKind::DollarQuoted => {
+                    let tag = &text[..text[1..].find('$').map_or(text.len(), |n| n + 2)];
+                    let rest = &text[tag.len().min(text.len())..];
+                    Some(rest.strip_suffix(tag).unwrap_or(rest))
+                }
+                SpanKind::String => Some(text.get(1..text.len().saturating_sub(1)).unwrap_or("")),
+                SpanKind::EscapeString => {
+                    Some(text.get(2..text.len().saturating_sub(1)).unwrap_or(""))
+                }
+                _ => None,
+            }
         })
         .collect();
-    let body = words.join(" ");
-    if calls_server_control(&body) || mentions_destructive_function(&body) {
-        return Some(
-            "names a function that acts on the server (sessions, settings, files, replication, WAL or statistics) in a DO or function body",
-        );
+    // Words only (not `$`, which rejoined would quote them again).
+    let words = |texts: &[String]| -> Vec<String> {
+        texts
+            .iter()
+            .flat_map(|t| {
+                t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let all: Vec<String> = literals.iter().map(|l| l.to_string()).collect();
+    let named = words(&all).join(" ");
+    if calls_server_control(&named) || mentions_destructive_function(&named) {
+        return Some(SERVER);
     }
-    if words.iter().any(|w| w == "execute") {
-        return Some("runs dynamic SQL (EXECUTE) in a DO or function body, which pgman can't read");
+    let makes_code = t(0) == Some("do")
+        || (t(0) == Some("create") && code.iter().any(|w| w == "function" || w == "procedure"));
+    if makes_code {
+        if let Some(pos) = code.iter().position(|w| w == "language") {
+            if !matches!(t(pos + 1), Some("plpgsql" | "sql")) {
+                return Some(
+                    "is code in a language other than PL/pgSQL or SQL, which pgman can't read",
+                );
+            }
+        }
+        // The body's own comments aren't code.
+        let bodies: Vec<String> = literals
+            .iter()
+            .map(|l| crate::safety::strip_sql_comments(l))
+            .collect();
+        let body = words(&bodies);
+        if body.iter().any(|w| w == "execute") {
+            return Some(
+                "runs dynamic SQL (EXECUTE) in a DO or function body, which pgman can't read",
+            );
+        }
+        if body.iter().any(|w| w == "call") {
+            return Some("CALLs a procedure from a DO or function body, which pgman can't read");
+        }
     }
     None
 }
@@ -846,6 +904,22 @@ mod tests {
             "DO $b$ BEGIN PERFORM PG_TERMINATE_BACKEND(1); END $b$;\n",
             "DO $$ BEGIN EXECUTE 'select 1'; END $$;\n",
             "CALL fix_things();\n",
+            // Bodies quoted otherwise, and names that can't be read.
+            "DO 'BEGIN PERFORM pg_terminate_backend(1); END';\n",
+            "DO E'BEGIN PERFORM pg_cancel_backend(0); END';\n",
+            "DO $$ BEGIN PERFORM U&\"pg_\\0074erminate_backend\"(1); END $$;\n",
+            "CREATE FUNCTION f() RETURNS bool LANGUAGE sql AS 'select pg_terminate_backend(1)';\n",
+            "CREATE FUNCTION f() RETURNS bool AS 'pg_terminate_backend' LANGUAGE internal;\n",
+            "DO LANGUAGE plperl $$ spi_exec_query('select 1'); $$;\n",
+            "DO $$ BEGIN CALL p(); END $$;\n",
+            "SELECT query_to_xml('select 1', true, false, '');\n",
+            "SELECT dblink_send_query('c', 'select 1');\n",
+            // Statements that act on the server read-only.
+            "ALTER SYSTEM SET work_mem = '4MB';\n",
+            "CHECKPOINT;\n",
+            "LOAD 'auto_explain';\n",
+            "COPY (SELECT 1) TO PROGRAM 'cat';\n",
+            "COPY t FROM '/tmp/x';\n",
         ] {
             let e = lift(sql).unwrap_err();
             assert!(e.contains("A one-run lift doesn't answer it"), "{sql}: {e}");
@@ -859,6 +933,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lifted, ["ledger is read-only in safety.toml"]);
+        // A body comment, a dollar-quoted value: not dynamic SQL. (A
+        // column named execute in a body is refused: over-matching.)
+        for sql in [
+            "DO $$ BEGIN -- do not EXECUTE twice\n UPDATE t SET a = 1 WHERE id = 1; END $$;\n",
+            "INSERT INTO notes (body) VALUES ($$please execute the plan$$);\n",
+        ] {
+            assert!(lift(sql).is_ok(), "{sql}");
+        }
         // The session is writable for the run: turning read-only off in
         // it adds nothing.
         assert!(
