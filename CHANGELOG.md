@@ -55,6 +55,9 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ### Fixed
 
+- `pgman run`: a `\c` to a database the environment doesn't list, but
+  another environment's `safety.toml` entry names, is refused: it was
+  checked under the first environment's entries.
 - `pgman run` refuses `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN` outside
   a transaction before anything runs, as the server would refuse it
   partway through.

@@ -106,7 +106,11 @@ server, say. In an environment, pgman uses that environment's entry for
 the database on the same server when there is one (it may have its own
 secret). Otherwise it keeps the same server and credentials and swaps the
 database, as psql does; a database named like prod ("prod" in it) is
-then protected, so the script is confirmed by typing its name. A quoted name works (`\c "Odd name"`); another
+then protected, so the script is confirmed by typing its name. A
+database the environment doesn't list but another environment's
+`safety.toml` entry names (`[databases."prod/ledger"]`) is refused: the
+script would be checked under this environment's entries, not that one.
+Run it against that environment, or give this one its own entry. A quoted name works (`\c "Odd name"`); another
 user, host or port does not.
 
 `\set ON_ERROR_STOP on` before any SQL, which psql scripts often start

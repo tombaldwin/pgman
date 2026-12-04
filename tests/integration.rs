@@ -14336,6 +14336,18 @@ fn mcp_run_shows_the_script_runs_it_once_confirmed_and_returns_its_notices() {
         is_error && text.contains("declined a script for that database"),
         "{text}"
     );
+    // \c to a database it-dev doesn't list, which another environment's
+    // safety.toml entry names, is refused before anything is asked.
+    let mut profile = std::fs::read_to_string(home.join(".config/pgman/safety.toml")).unwrap();
+    profile.push_str("\n[databases.\"it-other/postgres\"]\nread_only = true\n");
+    std::fs::write(home.join(".config/pgman/safety.toml"), profile).unwrap();
+    std::fs::write(home.join("other.sql"), "\\c postgres\nSELECT 1;\n").unwrap();
+    let (text, is_error, asked) = s.call_tool(13, "run", at("other.sql"), serde_json::json!({}));
+    assert!(asked.is_none());
+    assert!(
+        is_error && text.contains("[databases.\"it-other/postgres\"] is another environment's"),
+        "{text}"
+    );
     s.finish();
     let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }

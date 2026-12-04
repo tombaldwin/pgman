@@ -140,7 +140,15 @@ pub fn described(plan: &Plan, file: &str, base: &Resolved, limits: &str) -> Stri
 /// otherwise the same server and credentials with the database swapped,
 /// as psql's `\c` does. Blocking for an environment (it is listed
 /// again).
-fn segment_target(base: &Resolved, db: &str) -> Result<Resolved, String> {
+///
+/// Refused when the environment doesn't list `db` but another
+/// environment's safety.toml entry names it ([`foreign_entry`]): checked
+/// under this environment's scope, that entry wouldn't apply.
+fn segment_target(
+    base: &Resolved,
+    db: &str,
+    safety: &crate::safety::SafetyConfig,
+) -> Result<Resolved, String> {
     if db == base.database {
         return Ok(base.clone());
     }
@@ -148,8 +156,36 @@ fn segment_target(base: &Resolved, db: &str) -> Result<Resolved, String> {
         if let Ok(t) = target::resolve(&format!("{env}/{}/{db}", base.server), Want::Primary) {
             return Ok(t);
         }
+        if let Some(key) = foreign_entry(safety, env, db) {
+            return Err(format!(
+                "\\c {db}: {env} doesn't list it, and safety.toml's [databases.\"{key}\"] is \
+                 another environment's, which a script from {env} wouldn't be checked against. \
+                 Run it against that environment, or give {env} its own entry for {db}"
+            ));
+        }
     }
     Ok(with_database(base, db))
+}
+
+/// The key of a safety.toml entry for `db` under an environment other
+/// than `env` (`OTHER/db`, `OTHER/SERVER/db`), when `env` has none of
+/// its own for it. Pure.
+pub fn foreign_entry(safety: &crate::safety::SafetyConfig, env: &str, db: &str) -> Option<String> {
+    let under = |key: &str| -> Option<String> {
+        let parts: Vec<&str> = key.split('/').collect();
+        match parts.as_slice() {
+            [e, d] | [e, _, d] if *d == db => Some(e.to_string()),
+            _ => None,
+        }
+    };
+    let mut keys: Vec<&String> = safety.databases.keys().collect();
+    keys.sort();
+    if keys.iter().any(|k| under(k).as_deref() == Some(env)) {
+        return None;
+    }
+    keys.into_iter()
+        .find(|k| under(k).is_some_and(|e| e != env))
+        .cloned()
 }
 
 /// `base` with its database swapped for `db`: protected when `base` is,
@@ -355,9 +391,9 @@ pub async fn prepare(
     };
     let mut targets = Vec::new();
     for seg in &plan.segments {
-        let (b, db) = (base.clone(), seg.database.clone());
+        let (b, db, s) = (base.clone(), seg.database.clone(), safety.clone());
         targets.push(
-            tokio::task::spawn_blocking(move || segment_target(&b, &db))
+            tokio::task::spawn_blocking(move || segment_target(&b, &db, &s))
                 .await
                 .map_err(|e| format!("resolve task failed: {e}"))??,
         );
@@ -823,6 +859,26 @@ mod tests {
         let r = stopped_report(&p, 0, "ledger", 0, 0, &o, true);
         assert!(r.contains("committed: nothing — a dry run"), "{r}");
         assert!(!r.contains("rolled back: the transaction"), "{r}");
+    }
+
+    #[test]
+    fn another_environments_entry_for_a_database_is_found() {
+        let safety = crate::safety::SafetyConfig::parse_personal(
+            "[databases.\"prod/ledger\"]\nread_only = true\n[databases.\"stage/db1/ledgerlog\"]\nread_only = true\n[databases.\"dev/ledgerlog\"]\nread_only = false\n",
+        )
+        .0;
+        assert_eq!(
+            foreign_entry(&safety, "dev", "ledger").as_deref(),
+            Some("prod/ledger")
+        );
+        assert_eq!(foreign_entry(&safety, "prod", "ledger"), None);
+        // dev's own entry for it is the one that applies.
+        assert_eq!(foreign_entry(&safety, "dev", "ledgerlog"), None);
+        assert_eq!(
+            foreign_entry(&safety, "qa", "ledgerlog").as_deref(),
+            Some("dev/ledgerlog")
+        );
+        assert_eq!(foreign_entry(&safety, "dev", "other"), None);
     }
 
     #[test]
