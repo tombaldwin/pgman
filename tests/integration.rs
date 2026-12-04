@@ -10467,9 +10467,20 @@ fn a_script_is_refused_before_it_runs_anything() {
         e.contains("live is protected") && e.contains("--yes doesn't answer"),
         "{e}"
     );
-    let e = refused("p.sql", create.clone(), &["live-db", "p.sql"]);
+    let e = refused(
+        "p.sql",
+        create.clone(),
+        &["live/live-db/pgman_test", "p.sql"],
+    );
     assert!(
         e.contains("is protected") && e.contains("stdin isn't a terminal"),
+        "{e}"
+    );
+    // Named by the connection alone, live's safety.toml entries wouldn't
+    // apply: it is named through the environment, as for pgman execute.
+    let e = refused("p.sql", create.clone(), &["live-db", "p.sql", "--yes"]);
+    assert!(
+        e.contains("live-db is a server of live") && e.contains("live/live-db/<database>"),
         "{e}"
     );
     // The same server by URL, however spelled, is just as protected.

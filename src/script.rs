@@ -265,10 +265,12 @@ pub async fn run_cli(opts: &Opts) -> Result<String, String> {
     let text =
         std::fs::read_to_string(&opts.file).map_err(|e| format!("{}: {e}", opts.file.display()))?;
     let segments = script::split(&text)?;
-    let t = opts.target.clone();
-    let base = tokio::task::spawn_blocking(move || target::resolve(&t, Want::Primary))
-        .await
-        .map_err(|e| format!("resolve task failed: {e}"))??;
+    // As `pgman execute` finds it: a connection an environment lists is
+    // named through the environment, so its safety.toml entries apply.
+    let base = crate::inventory::execute::locate(&crate::inventory::execute::Named::Any(
+        opts.target.clone(),
+    ))
+    .await?;
     let mut safety = crate::project::merge_safety(
         crate::safety::SafetyConfig::load_personal().0,
         std::env::current_dir()

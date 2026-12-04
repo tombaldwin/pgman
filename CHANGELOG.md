@@ -27,6 +27,9 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ### Fixed
 
+- `pgman run` named by a connection that an environment lists is
+  refused, saying to name it `ENV/SERVER/DATABASE`, as `pgman execute`
+  is: named alone, that environment's safety.toml entries didn't apply.
 - MCP `execute`, `dump` and `restore`: a wrong name typed, or Accept
   without the tick, no longer locks that database out for the rest of
   the session. It refuses that one call, and the operator is asked again

@@ -172,7 +172,10 @@ impl ExecPlan {
 
 /// `safety` placed where `r` is: an environment's `ENV/…` entries
 /// apply to its databases, bare names alone to anything else. Pure.
-fn scoped(safety: &crate::safety::SafetyConfig, r: &Resolved) -> crate::safety::SafetyConfig {
+pub(crate) fn scoped(
+    safety: &crate::safety::SafetyConfig,
+    r: &Resolved,
+) -> crate::safety::SafetyConfig {
     match &r.environment {
         Some(env) => safety.scoped(env, Some(&r.server)),
         None => safety.unscoped(),
@@ -181,7 +184,7 @@ fn scoped(safety: &crate::safety::SafetyConfig, r: &Resolved) -> crate::safety::
 
 /// `named`, found as a primary (blocking: the aws CLI may run), and
 /// checked to be what it names. A replica the resolver refuses itself.
-async fn locate(named: &Named) -> Result<Resolved, String> {
+pub(crate) async fn locate(named: &Named) -> Result<Resolved, String> {
     let text = named.text()?;
     let (r, envs) = tokio::task::spawn_blocking(move || {
         target::resolve(&text, Want::Primary)
