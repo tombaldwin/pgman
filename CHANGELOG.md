@@ -14,6 +14,10 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   a classic key in `encrypt = "age:…"` is refused, saying to make a new
   key with `pgman key new` and put it there. age 0.13, which pgman now
   uses, deprecates encrypting to classic keys.
+- `pgman run` skips `\set ON_ERROR_STOP on` before a script's first
+  statement, which psql scripts often start with: pgman always stops at
+  the first failure. Any other meta-command still refuses the script
+  before it runs, as the help now says.
 
 ### Security
 

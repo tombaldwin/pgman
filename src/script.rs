@@ -24,7 +24,10 @@ way psql -f does: anything outside a transaction commits as it runs.
 or a postgres:// URL); its primary, never a replica.
 
 `\\c DATABASE` on a line of its own switches to another database of the
-same environment (or server). No other psql meta-command is read.
+same environment (or server). `\\set ON_ERROR_STOP on` before any SQL
+is skipped: pgman always stops at the first failure. Any other psql
+meta-command (`\\set`, `\\i`, …) is not skipped: the script is refused
+before it runs.
 
 Checked before it runs: every database must be writable in safety.toml,
 a guard set to block refuses it, and no transaction may stay open at a

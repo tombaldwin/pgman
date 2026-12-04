@@ -10,9 +10,10 @@
 //!
 //! A script may switch database with psql's `\c DATABASE` on a line of
 //! its own — a second database on the same server, such as a logging
-//! one — so it splits into [`Segment`]s, one per database. No other psql
-//! meta-command is read, and a transaction can't stay open across a
-//! `\c` (psql would drop it with the connection).
+//! one — so it splits into [`Segment`]s, one per database.
+//! `\set ON_ERROR_STOP on` at the top is skipped (pgman always stops);
+//! no other psql meta-command is read, and a transaction can't stay
+//! open across a `\c` (psql would drop it with the connection).
 //!
 //! [`split`], [`tx_effect`] and [`plan`] are pure; [`run`] is the
 //! execution on a connection the caller opened.
@@ -58,8 +59,30 @@ fn meta_args(rest: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Split `text` at its `\c DATABASE` lines. Any other line starting with
-/// `\` is a psql meta-command pgman doesn't run, and is refused. Pure.
+/// `\set ON_ERROR_STOP on` (or `true`, `yes`, `1`), which psql scripts
+/// often start with, asks for what pgman always does: stop at the first
+/// failure. Any other `\set` is refused: pgman can't keep going past a
+/// failure, and doesn't substitute variables. Pure.
+fn stops_on_error(rest: &str) -> Result<(), String> {
+    match meta_args(rest).as_deref() {
+        Some([name, value]) if name == "ON_ERROR_STOP" => {
+            match value.to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" | "1" => Ok(()),
+                _ => Err(format!(
+                    "\\set ON_ERROR_STOP {value}: pgman always stops at the first failure; remove the line"
+                )),
+            }
+        }
+        _ => Err(
+            "\\set is a psql meta-command pgman doesn't run (only \\set ON_ERROR_STOP on, which pgman always does); pgman doesn't substitute variables"
+                .to_string(),
+        ),
+    }
+}
+
+/// Split `text` at its `\c DATABASE` lines. `\set ON_ERROR_STOP on`
+/// before any SQL is skipped (see [`stops_on_error`]); any other line starting with `\` is
+/// a psql meta-command pgman doesn't run, and is refused. Pure.
 pub fn split(text: &str) -> Result<Vec<Segment>, String> {
     let mut out = vec![Segment {
         database: None,
@@ -76,6 +99,17 @@ pub fn split(text: &str) -> Result<Vec<Segment>, String> {
             continue;
         };
         let (cmd, rest) = meta.split_once(char::is_whitespace).unwrap_or((meta, ""));
+        // Only before any SQL: later, the line could sit inside a quoted
+        // string or a DO body, which skipping it would change.
+        let at_top = out.len() == 1
+            && crate::safety::strip_sql_comments(&out[0].sql)
+                .trim()
+                .is_empty();
+        if cmd == "set" && at_top {
+            stops_on_error(rest).map_err(|why| format!("line {lineno}: {why}"))?;
+            out[0].sql.push('\n');
+            continue;
+        }
         if cmd != "c" && cmd != "connect" {
             return Err(format!(
                 "line {lineno}: \\{cmd} is a psql meta-command pgman doesn't run; only \\c DATABASE is read"
@@ -466,8 +500,29 @@ mod tests {
     }
 
     #[test]
+    fn on_error_stop_is_what_pgman_does_anyway() {
+        for v in ["on", "ON", "true", "yes", "1"] {
+            let segs = split(&format!("\\set ON_ERROR_STOP {v}\nselect 1;\n")).unwrap();
+            assert_eq!(segs.len(), 1, "{v}");
+            // The line is kept as a blank one, so statements keep their lines.
+            assert_eq!(segs[0].sql, "\nselect 1;\n", "{v}");
+        }
+        let segs = split("-- the fix\n\\set ON_ERROR_STOP on\nselect 1;\n").unwrap();
+        assert_eq!(segs[0].sql, "-- the fix\n\nselect 1;\n");
+    }
+
+    #[test]
     fn other_meta_commands_and_connect_options_are_refused() {
         assert!(split("\\set x 1\n").unwrap_err().contains("line 1: \\set"));
+        assert!(split("\\set ON_ERROR_STOP off\n")
+            .unwrap_err()
+            .contains("line 1: \\set ON_ERROR_STOP off"));
+        assert!(split("\\set on_error_stop on\n").is_err());
+        assert!(split("\\set ON_ERROR_STOP\n").is_err());
+        // After SQL it might be inside a string, so it is refused.
+        assert!(split("select 1;\n\\set ON_ERROR_STOP on\n")
+            .unwrap_err()
+            .contains("line 2: \\set"));
         assert!(split("select 1;\n  \\i other.sql\n")
             .unwrap_err()
             .contains("line 2: \\i"));

@@ -84,8 +84,12 @@ the database on the same server when there is one (it may have its own
 secret). Otherwise it keeps the same server and credentials and swaps the
 database, as psql does; a database named like prod ("prod" in it) is
 then protected, so the script is confirmed by typing its name. A quoted name works (`\c "Odd name"`); another
-user, host or port does not. No other psql meta-command (`\set`, `\i`,
-…) is read, and a script containing one is refused.
+user, host or port does not.
+
+`\set ON_ERROR_STOP on` before any SQL, which psql scripts often start
+with, is skipped: pgman always stops at the first failure. Any other psql
+meta-command (`\set`, `\i`, …) is not skipped or sent: a script
+containing one is refused before anything runs.
 
 ## Patches outside a transaction
 
