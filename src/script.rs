@@ -180,7 +180,7 @@ pub fn limits_within(timeout_ms: u64, origin: &str) -> String {
         format!("at most {} ({origin})", human_ms(timeout_ms))
     };
     format!(
-        "each statement waits at most {} for a lock and runs for {run}; VACUUM and CONCURRENTLY have no time limit",
+        "each statement waits at most {} for a lock and runs for {run}, unless the script sets its own; VACUUM and CONCURRENTLY have no time limit",
         crate::query::apply::LOCK_TIMEOUT
     )
 }
