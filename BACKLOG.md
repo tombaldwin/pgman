@@ -7,11 +7,6 @@ window: PLAN.md — an item lives in exactly one of the two.
 
 ### MCP run — follow-ups (2026-12-04)
 
-- **Lifting safety.toml for one script run.** `execute` and
-  `apply_patches` let the operator lift a read-only database or a
-  blocking guard for one run by typing the name; a script can't, over
-  MCP or in `pgman run`: the operator changes safety.toml. Tom's call
-  whether a script should get the one-run lift.
 - **A script's notices are queued unbounded while one statement runs.**
   `run` keeps 200 and counts the rest, but a `DO` loop that raises a
   notice per row queues them all in memory until the statement ends.
@@ -402,10 +397,10 @@ batch.
 ### After the production-twin patching work (2026-11-09)
 
 - **A one-run lift in the TUI and `pgman apply`** (needs Tom). MCP's
-  `apply_patches` offers the operator a typed-name lift of a read-only
-  database and blocked statements; the TUI's `P` and `pgman apply`
-  still say to change safety.toml or declare the statement in the
-  patch. A human at the terminal could be offered the same lift.
+  `apply_patches` and `execute`, and `pgman run`, offer the operator a
+  typed-name lift of a read-only database and blocked statements; the
+  TUI's `P` and `pgman apply` still say to change safety.toml or
+  declare the statement in the patch.
 - **Qualified safety keys for MCP `query` and `--batch`.** They match
   bare names only: a connections.toml entry or a URL isn't placed in an
   environment. Matching a connection to an environment's server by

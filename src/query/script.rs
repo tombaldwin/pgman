@@ -309,6 +309,87 @@ pub fn plan(
     })
 }
 
+/// `safety` with `db` writable: statements judged as on a writable
+/// session, read-only refused as itself. Pure.
+fn writable_for(safety: &crate::safety::SafetyConfig, db: &str) -> crate::safety::SafetyConfig {
+    let mut w = safety.clone();
+    if safety.profile_for(db).read_only {
+        let mut profile = safety.profile_for(db).clone();
+        profile.read_only = false;
+        w.databases.insert(
+            safety.entry_key(db).unwrap_or_else(|| db.to_string()),
+            profile,
+        );
+    }
+    w
+}
+
+/// [`plan`], with what the operator may lift for one run: a database
+/// `safety` keeps read-only, and statements a `Block` guard of its
+/// stops. `floor` is the project's rules alone
+/// (`project::project_floor`): what it refuses, no lift answers, and
+/// nor does anything else (a script that won't split, a transaction
+/// left open, two-phase commit…). The plan, and what running it lifts
+/// (empty when `safety` refuses nothing). Pure.
+pub fn plan_lifting(
+    safety: &crate::safety::SafetyConfig,
+    floor: &crate::safety::SafetyConfig,
+    target_db: &str,
+    segments: &[Segment],
+) -> Result<(Plan, Vec<String>), String> {
+    let refused = match plan(safety, target_db, segments) {
+        Ok(p) => return Ok((p, Vec::new())),
+        Err(e) => e,
+    };
+    // What no setting answers is refused as itself.
+    plan(
+        &crate::project::project_floor(safety, None),
+        target_db,
+        segments,
+    )?;
+    let mut p = plan(floor, target_db, segments).map_err(|e| {
+        format!("{e} (set by this project's .pgman/pgman.toml, which no lift answers)")
+    })?;
+    let mut lifted = Vec::new();
+    for seg in &mut p.segments {
+        let db = seg.database.clone();
+        if safety.profile_for(&db).read_only {
+            lifted.push(format!("{db} is read-only in safety.toml"));
+        }
+        let writable = writable_for(safety, &db);
+        for stmt in &seg.statements {
+            let d = crate::safety::evaluate(&writable, &db, stmt);
+            if d.guard == crate::safety::Guard::Block {
+                lifted.push(format!(
+                    "{} on {db}, blocked by safety.toml (statement: {})",
+                    d.kind.describe(),
+                    crate::batch::terminal_safe(&one_line(stmt, 120))
+                ));
+            }
+        }
+        let asked: Vec<String> = seg
+            .statements
+            .iter()
+            .filter(|s| !crate::safety::is_transaction_control(s))
+            .cloned()
+            .collect();
+        seg.confirms = super::apply::guard_confirms(&writable, &db, &asked);
+    }
+    if lifted.is_empty() {
+        return Err(refused);
+    }
+    Ok((p, lifted))
+}
+
+/// `s` on one line, cut at `max` characters. Pure.
+fn one_line(s: &str, max: usize) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    match one.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &one[..i]),
+        None => one,
+    }
+}
+
 /// Why a script can't run on `db`, which `safety` keeps read-only: where
 /// that comes from, and the lines that change it. Pure.
 pub fn read_only_refusal(safety: &crate::safety::SafetyConfig, db: &str) -> String {
@@ -655,6 +736,46 @@ mod tests {
         assert_eq!(segs[1].line, 3);
         assert_eq!(segs[1].sql, "insert into log values (1);\n");
         assert_eq!(segs[2].database.as_deref(), Some("Odd \"name\""));
+    }
+
+    #[test]
+    fn a_lift_answers_read_only_and_blocking_guards_and_nothing_else() {
+        let personal = crate::safety::SafetyConfig::parse_personal(
+            "[default]\nread_only = true\n[default.guards]\ndrop = \"block\"\n",
+        )
+        .0;
+        let floor = crate::project::project_floor(&personal, None);
+        let lift = |sql: &str| plan_lifting(&personal, &floor, "ledger", &split(sql).unwrap());
+        let (p, lifted) = lift("BEGIN;\nupdate t set a = 1 where id = 1;\nCOMMIT;\n").unwrap();
+        assert_eq!(p.statements(), 3);
+        assert_eq!(lifted, ["ledger is read-only in safety.toml"]);
+        let (_, lifted) = lift("drop table t;\n").unwrap();
+        assert_eq!(lifted.len(), 2, "{lifted:?}");
+        assert!(
+            lifted[1].starts_with("DROP on ledger, blocked by safety.toml"),
+            "{lifted:?}"
+        );
+        // What no setting answers is refused as itself.
+        assert!(lift("BEGIN;\nupdate t set a = 1 where id = 1;\n")
+            .unwrap_err()
+            .contains("ends inside the transaction"));
+        // Nothing refused, nothing lifted.
+        let open = writable();
+        let (_, lifted) = plan_lifting(
+            &open,
+            &floor,
+            "ledger",
+            &split("insert into t values (1);\n").unwrap(),
+        )
+        .unwrap();
+        assert!(lifted.is_empty());
+        // What the project refuses, no lift answers.
+        let project: crate::project::ProjectSafety =
+            toml::from_str("[databases.ledger]\nread_only = true\n").unwrap();
+        let tight = crate::project::project_floor(&personal, Some(&project));
+        let e =
+            plan_lifting(&personal, &tight, "ledger", &split("select 1;\n").unwrap()).unwrap_err();
+        assert!(e.contains("no lift answers"), "{e}");
     }
 
     #[test]

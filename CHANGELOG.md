@@ -21,8 +21,14 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   at the first failure with the open transaction rolled back. The result
   lists the statements run and the server's notices during each.
   `dry_run` runs it all in one transaction, the script's own as
-  savepoints, and rolls it back. Nothing lifts `safety.toml` over MCP. A
+  savepoints, and rolls it back. A
   Decline is final for the database; one question at a time.
+- `pgman run` and MCP `run`: a database `safety.toml` keeps read-only,
+  or a statement a `block` guard stops, is lifted for one run when the
+  operator types the target's name, as for MCP `execute` and
+  `apply_patches`. `--yes` doesn't answer it; over MCP a script too long
+  to show whole isn't offered for a lift; what the project's
+  `.pgman/pgman.toml` refuses never is.
 - `pgman run` prints the server's notices (`RAISE NOTICE`…) with the
   statement each came during, and logs who confirmed the script and what
   it did (`pgman::run`).

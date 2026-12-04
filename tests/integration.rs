@@ -10499,7 +10499,12 @@ fn a_script_is_refused_before_it_runs_anything() {
         format!("{create}DROP TABLE pgman_test_other;\n"),
         &["local", "b.sql", "--yes"],
     );
-    assert!(e.contains("blocked by safety on pgman_test"), "{e}");
+    // A blocking guard is lifted only on the typed name, never by --yes.
+    assert!(
+        e.contains("DROP on pgman_test, blocked by safety.toml")
+            && e.contains("which --yes doesn't answer"),
+        "{e}"
+    );
     let e = refused(
         "o.sql",
         format!("{create}BEGIN;\nINSERT INTO {t} VALUES (1);\n"),
@@ -10507,11 +10512,15 @@ fn a_script_is_refused_before_it_runs_anything() {
     );
     assert!(e.contains("ends inside the transaction"), "{e}");
     std::fs::remove_file(home.join(".config/pgman/safety.toml")).unwrap();
-    let e = refused("p.sql", create, &["local", "p.sql", "--yes"]);
+    let e = refused("p.sql", create.clone(), &["local", "p.sql", "--yes"]);
     assert!(
-        e.contains("pgman_test is read-only (read-only is the default)"),
+        e.contains(
+            "needs safety.toml lifted for this run (pgman_test is read-only in safety.toml)"
+        ) && e.contains("typing local, which --yes doesn't answer"),
         "{e}"
     );
+    let e = refused("p.sql", create, &["local", "p.sql"]);
+    assert!(e.contains("stdin isn't a terminal"), "{e}");
     std::fs::write(home.join(".config/pgman/safety.toml"), WRITABLE_PROFILE).unwrap();
     let e = refused(
         "s.sql",
@@ -14344,7 +14353,8 @@ fn mcp_run_asks_one_question_at_a_time_and_checks_again_after_the_answer() {
             refused = Some(frame);
         }
     }
-    // While the operator reads, the database becomes read-only.
+    // While the operator reads, the database becomes read-only: the plan
+    // would now lift that, which the operator wasn't asked.
     std::fs::remove_file(home.join(".config/pgman/safety.toml")).unwrap();
     let question = question.unwrap();
     writeln!(
@@ -14356,14 +14366,79 @@ fn mcp_run_asks_one_question_at_a_time_and_checks_again_after_the_answer() {
     let frame = s.next();
     let (text, is_error) = reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
     assert!(
-        is_error
-            && text.contains("nothing run: checked again after the answer")
-            && text.contains("read-only"),
+        is_error && text.contains("nothing run: the plan changed while the operator was asked"),
         "{text}"
     );
     assert!(on("pgman_test", &format!("SELECT 1 FROM {t}"))
         .unwrap()
         .is_empty());
+    s.finish();
+    let _ = on("pgman_test", &format!("DROP TABLE {t}"));
+}
+
+/// A database safety.toml keeps read-only takes the name typed to run a
+/// script there, which lifts that for the one run; a script too long to
+/// show whole isn't offered for a lift.
+#[test]
+fn mcp_run_lifts_read_only_for_one_run_on_the_typed_name() {
+    let home = scratch_home_without_profile("mcp-run-lift");
+    let t = it_name("mcprunlift");
+    let _ = on("pgman_test", &format!("DROP TABLE IF EXISTS {t}"));
+    on("pgman_test", &format!("CREATE TABLE {t} (id int)")).unwrap();
+    std::fs::write(home.join("a.sql"), format!("INSERT INTO {t} VALUES (1);\n")).unwrap();
+    std::fs::write(
+        home.join("long.sql"),
+        format!("INSERT INTO {t} VALUES (2);\n-- {}\n", "x".repeat(7000)),
+    )
+    .unwrap();
+    let mut s = ExecSession::start_with(&home, false);
+    let at = |path: &str| serde_json::json!({"environment": "it-dev", "server": "local", "database": "pgman_test", "path": path});
+
+    let (text, is_error, asked) = s.call_tool(
+        2,
+        "run",
+        at("a.sql"),
+        serde_json::json!({"action": "accept", "content": {"run": true}}),
+    );
+    let message = asked.unwrap();
+    assert!(
+        message.contains("WARNING, FOR THIS RUN ONLY: safety.toml refuses what follows")
+            && message.contains("pgman_test is read-only in safety.toml")
+            && message.contains("Type it-dev to confirm: it lifts safety.toml for this run"),
+        "{message}"
+    );
+    assert!(is_error && text.contains("doesn't match it-dev"), "{text}");
+    assert!(on("pgman_test", &format!("SELECT 1 FROM {t}"))
+        .unwrap()
+        .is_empty());
+
+    let (text, is_error, _) = s.call_tool(
+        3,
+        "run",
+        at("a.sql"),
+        serde_json::json!({"action": "accept", "content": {"environment": "it-dev"}}),
+    );
+    assert!(!is_error, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["ok"], true, "{text}");
+    assert_eq!(
+        v["lifted_for_this_run"],
+        serde_json::json!(["pgman_test is read-only in safety.toml"]),
+        "{text}"
+    );
+    assert_eq!(
+        on("pgman_test", &format!("SELECT 1 FROM {t}"))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (text, is_error, asked) = s.call_tool(4, "run", at("long.sql"), serde_json::json!({}));
+    assert!(asked.is_none(), "a cut script isn't offered for a lift");
+    assert!(
+        is_error && text.contains("too long to show the operator whole"),
+        "{text}"
+    );
     s.finish();
     let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }

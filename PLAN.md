@@ -90,7 +90,9 @@ had to be typed as `! pgman run …`): `pgman run`'s checks over MCP, the
 script read once (at a git ref for a protected database) and shown
 whole, notices returned, a dry run in one rolled-back transaction; and
 in `pgman run`, `\set ON_ERROR_STOP on` skipped and an environment's
-connection named through it. Waiting on Tom's go for 0.5.6.
+connection named through it. Tom then asked for the one-run lift on a
+script (a read-only database, a blocking guard, on the typed name), in
+`pgman run` and MCP `run` both. Waiting on Tom's go for 0.5.6.
 
 **v0.5.5 (2026-11-19):** MCP `execute`, one INSERT, UPDATE
 or DELETE confirmed by the operator, asked for by the client lead after

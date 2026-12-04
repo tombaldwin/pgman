@@ -80,18 +80,19 @@ pub fn parse_cli(args: &[String]) -> Result<Opts, String> {
 /// The largest script read: a script, not a data load.
 pub const MAX_SCRIPT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// What the operator is asked, and the answer that accepts. Pure.
+/// What the operator is asked, and the answer that accepts: `typed`,
+/// the name to type and why, else `y`. Pure.
 pub fn question(
     plan: &Plan,
     file: &str,
     base: &Resolved,
-    protected_name: Option<&str>,
+    typed: Option<(&str, &str)>,
     timeout_ms: u64,
 ) -> (String, String) {
     let q = described(plan, file, base, &limits(timeout_ms));
-    match protected_name {
-        Some(name) => (
-            format!("{q}\n{name} is protected: type {name} to go on: "),
+    match typed {
+        Some((name, why)) => (
+            format!("{q}\n{why}: type {name} to go on: "),
             name.to_string(),
         ),
         None => (format!("{q}\ngo on? [y/N] "), "y".to_string()),
@@ -269,22 +270,67 @@ pub struct Prepared {
     /// The name a protected target is confirmed by typing, and why it
     /// is protected.
     pub protected: Option<(String, String)>,
+    /// What safety.toml refuses that this run lifts, once the operator
+    /// confirms it by typing the name ([`Prepared::confirm_name`]).
+    pub lifted: Vec<String>,
+}
+
+impl Prepared {
+    /// The name typed to confirm: a protected target's, else the
+    /// target's environment or connection.
+    pub fn confirm_name(&self) -> String {
+        match &self.protected {
+            Some((name, _)) => name.clone(),
+            None => self
+                .base
+                .environment
+                .clone()
+                .unwrap_or_else(|| self.base.label.clone()),
+        }
+    }
+
+    /// The warning a confirmation that lifts safety.toml opens with,
+    /// when it does. Pure.
+    pub fn lift_warning(&self) -> Option<String> {
+        (!self.lifted.is_empty()).then(|| {
+            format!(
+                "WARNING, FOR THIS RUN ONLY: safety.toml refuses what follows, and confirming \
+                 lifts it for this script, this once: {}. safety.toml stays as it is.",
+                self.lifted.join("; ")
+            )
+        })
+    }
 }
 
 /// Check `text` against `safety` (personal merged with the project's)
 /// for the target `named`, and find each database it runs on. Nothing
-/// connects for writing.
+/// connects for writing. With `floor`, the project's rules alone
+/// (`project::project_floor`), what `safety` refuses that a lift
+/// answers is planned and named in [`Prepared::lifted`]
+/// ([`script::plan_lifting`]); without, it is refused.
 pub async fn prepare(
     text: &str,
     named: &Named,
     safety: crate::safety::SafetyConfig,
+    floor: Option<crate::safety::SafetyConfig>,
 ) -> Result<Prepared, String> {
     let segments = script::split(text)?;
     // As `pgman execute` finds it: a connection an environment lists is
     // named through the environment, so its safety.toml entries apply.
     let base = crate::inventory::execute::locate(named).await?;
     let safety = crate::inventory::execute::scoped(&safety, &base);
-    let plan = script::plan(&safety, &base.database, &segments)?;
+    let (plan, lifted) = match floor {
+        Some(floor) => script::plan_lifting(
+            &safety,
+            &crate::inventory::execute::scoped(&floor, &base),
+            &base.database,
+            &segments,
+        )?,
+        None => (
+            script::plan(&safety, &base.database, &segments)?,
+            Vec::new(),
+        ),
+    };
     let mut targets = Vec::new();
     for seg in &plan.segments {
         let (b, db) = (base.clone(), seg.database.clone());
@@ -306,6 +352,7 @@ pub async fn prepare(
         targets,
         safety,
         protected,
+        lifted,
     })
 }
 
@@ -498,7 +545,7 @@ pub fn audit_confirmed(p: &Prepared, source: &str, dry: bool, how: &str, who: &s
         .iter()
         .map(|s| s.database.as_str())
         .collect();
-    tracing::info!(target: "pgman::run", place = %p.base.describe(), databases = ?databases, source = %source, statements = p.plan.statements(), protected = p.protected.is_some(), dry, confirmed = how, by = %who, os_user = %std::env::var("USER").unwrap_or_default(), "script confirmed");
+    tracing::info!(target: "pgman::run", place = %p.base.describe(), databases = ?databases, source = %source, statements = p.plan.statements(), protected = p.protected.is_some(), lifted = ?p.lifted, dry, confirmed = how, by = %who, os_user = %std::env::var("USER").unwrap_or_default(), "script confirmed");
 }
 
 /// The audit line for what a confirmed script did.
@@ -532,26 +579,35 @@ pub async fn run_cli(opts: &Opts) -> Result<String, String> {
     }
     let text =
         std::fs::read_to_string(&opts.file).map_err(|e| format!("{}: {e}", opts.file.display()))?;
-    let safety = crate::project::merge_safety(
-        crate::safety::SafetyConfig::load_personal().0,
-        std::env::current_dir()
-            .ok()
-            .and_then(|cwd| crate::project::load_from(&cwd))
-            .and_then(|(_, cfg)| cfg.safety)
-            .as_ref(),
-    );
+    let personal = crate::safety::SafetyConfig::load_personal().0;
+    let project = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::project::load_from(&cwd))
+        .and_then(|(_, cfg)| cfg.safety);
+    let safety = crate::project::merge_safety(personal.clone(), project.as_ref());
+    let floor = crate::project::project_floor(&personal, project.as_ref());
     let named = crate::inventory::execute::Named::Any(opts.target.clone());
-    let p = prepare(&text, &named, safety).await?;
+    let p = prepare(&text, &named, safety, Some(floor)).await?;
     let file = opts.file.display().to_string();
-    if let Some((name, why)) = &p.protected {
+    let typed_why = match (&p.protected, p.lifted.is_empty()) {
+        (Some((name, why)), _) => Some(format!("{name} is protected ({why})")),
+        (None, false) => Some(format!(
+            "the script needs safety.toml lifted for this run ({})",
+            p.lifted.join("; ")
+        )),
+        (None, true) => None,
+    };
+    if let Some(why) = &typed_why {
         if opts.yes {
             return Err(format!(
-                "{name} is protected ({why}): it is confirmed by typing its name, which --yes doesn't answer"
+                "{why}: it is confirmed by typing {}, which --yes doesn't answer",
+                p.confirm_name()
             ));
         }
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             return Err(format!(
-                "{name} is protected ({why}): it is confirmed by typing its name, and stdin isn't a terminal"
+                "{why}: it is confirmed by typing {}, and stdin isn't a terminal",
+                p.confirm_name()
             ));
         }
     }
@@ -559,20 +615,23 @@ pub async fn run_cli(opts: &Opts) -> Result<String, String> {
         "--yes"
     } else {
         let timeout = p.safety.profile_for(&p.base.database).statement_timeout_ms;
-        let (prompt, accept) = question(
-            &p.plan,
-            &file,
-            &p.base,
-            p.protected.as_ref().map(|(n, _)| n.as_str()),
-            timeout,
-        );
+        let name = p.confirm_name();
+        let why = match &p.protected {
+            Some((n, _)) => format!("{n} is protected"),
+            None => "safety.toml is lifted for this run".to_string(),
+        };
+        let typed = typed_why.as_ref().map(|_| (name.as_str(), why.as_str()));
+        let (mut prompt, accept) = question(&p.plan, &file, &p.base, typed, timeout);
+        if let Some(w) = p.lift_warning() {
+            prompt = format!("{w}\n{prompt}");
+        }
         let ok = tokio::task::spawn_blocking(move || crate::pgtool::confirm_cli(&prompt, &accept))
             .await
             .map_err(|e| format!("prompt task failed: {e}"))??;
         if !ok {
             return Err("not confirmed; nothing ran".to_string());
         }
-        if p.protected.is_some() {
+        if typed_why.is_some() {
             "typed the name"
         } else {
             "answered y"
@@ -671,7 +730,13 @@ mod tests {
             "{q}"
         );
         assert_eq!(human_ms(120_000), "2m");
-        let (q, accept) = question(&p, "x.sql", &base(), Some("live"), 30_000);
+        let (q, accept) = question(
+            &p,
+            "x.sql",
+            &base(),
+            Some(("live", "live is protected")),
+            30_000,
+        );
         assert!(
             q.ends_with("type live to go on: ") && accept == "live",
             "{q}"

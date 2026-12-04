@@ -30,9 +30,8 @@ pgman run staging/ledger fix-balances.sql
 Before anything connects for writing:
 
 - Every database the script touches must be writable in `safety.toml`
-  (`read_only = false`).
-- A statement that a guard set to `block` stops refuses the whole
-  script.
+  (`read_only = false`), and no statement may be one a guard set to
+  `block` stops, unless you lift that for the run when asked (below).
 - The script must split cleanly into statements (every quote and comment
   closed). Unicode-escaped names (`U&"…"`) and two-phase commit are
   refused.
@@ -49,6 +48,13 @@ and anything the `confirm` guards would ask about (`TRUNCATE`, …). Answer
 A protected target (`protected = true`, or a name containing "prod") is
 confirmed by typing its name. `--yes` doesn't answer that, and without a
 terminal pgman refuses.
+
+A database `safety.toml` keeps read-only, or a statement a guard set to
+`block` stops, is put to you instead of refused: the question opens with
+a warning naming each, and typing the target's name lifts them for this
+one run. `safety.toml` stays as it is, and `--yes` doesn't answer it.
+What the project's `.pgman/pgman.toml` `[safety]` refuses is never
+lifted.
 
 ## While it runs
 
@@ -89,7 +95,8 @@ An agent connected to `pgman mcp serve` can ask to run a script with the
 which shows the script's text and where it came from. A protected
 database's script is read at a git `ref`, so what you confirm is a
 committed file; `dry_run` runs it all in one transaction, rolled back.
-Nothing lifts `safety.toml` there. See [MCP](mcp.md).
+A read-only database or a blocking guard is lifted there as here, on the
+typed name, but not for a script too long to show whole. See [MCP](mcp.md).
 
 ## Another database: `\c`
 
