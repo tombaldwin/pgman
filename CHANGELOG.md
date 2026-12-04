@@ -10,8 +10,9 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 - The functions that run a query given as text (`query_to_xml`,
   `query_to_xmlschema`, `query_to_xml_and_xmlschema`, `cursor_to_xml`,
-  `cursor_to_xmlschema`, `ts_stat`), every `dblink…` function and
-  adminpack's `pg_file_…` count as acting on the server: a `SELECT`
+  `cursor_to_xmlschema`, `ts_stat`, tablefunc's `crosstab…` and
+  `connectby`), dblink's functions and adminpack's file writers count
+  as acting on the server: a `SELECT`
   calling one is no plain read, MCP `query` and `execute` refuse it,
   and a one-run lift never answers it. The query inside the string
   could call anything.

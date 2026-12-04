@@ -674,21 +674,43 @@ const DESTRUCTIVE_FUNCTIONS: &[&str] = &[
     "cursor_to_xml",
     "cursor_to_xmlschema",
     "ts_stat",
+    // tablefunc's: the same, the query their first argument.
+    "crosstab",
+    "crosstab2",
+    "crosstab3",
+    "crosstab4",
+    "connectby",
+    // dblink's, by name (a prefix would take a column `dblink_id`): a
+    // connection of its own, writable whatever this session is, running
+    // SQL text.
+    "dblink",
+    "dblink_exec",
+    "dblink_connect",
+    "dblink_connect_u",
+    "dblink_disconnect",
+    "dblink_open",
+    "dblink_fetch",
+    "dblink_close",
+    "dblink_send_query",
+    "dblink_get_result",
+    "dblink_cancel_query",
+    "dblink_get_connections",
+    "dblink_is_busy",
+    "dblink_error_message",
+    "dblink_get_notify",
+    // adminpack's file writers (`pg_file_settings` is a view to read).
+    "pg_file_write",
+    "pg_file_rename",
+    "pg_file_unlink",
+    "pg_file_sync",
 ];
 
-/// Name families of [`DESTRUCTIVE_FUNCTIONS`], by prefix: dblink's (a
-/// connection of its own, writable whatever this session is, running
-/// SQL text) and adminpack's file writers.
-const DESTRUCTIVE_FAMILIES: &[&str] = &["dblink", "pg_file_"];
-
 /// `true` if `sql`'s code (not its string literals) calls one of
-/// [`DESTRUCTIVE_FUNCTIONS`] or [`DESTRUCTIVE_FAMILIES`].
+/// [`DESTRUCTIVE_FUNCTIONS`].
 pub(crate) fn mentions_destructive_function(sql: &str) -> bool {
     let toks = code_tokens(sql);
-    toks.iter().any(|t| {
-        DESTRUCTIVE_FUNCTIONS.contains(&t.as_str())
-            || DESTRUCTIVE_FAMILIES.iter().any(|p| t.starts_with(p))
-    })
+    toks.iter()
+        .any(|t| DESTRUCTIVE_FUNCTIONS.contains(&t.as_str()))
 }
 
 /// Server-control functions Postgres runs inside a read-only transaction:
@@ -3425,8 +3447,17 @@ mod tests {
             "SELECT query_to_xml('select pg_cancel_backend(0)', true, false, '')",
             "SELECT * FROM ts_stat('select 1')",
             "SELECT cursor_to_xml('c', 1, true, false, '')",
+            "SELECT * FROM crosstab('select 1, 2, 3') AS t(a int, b int)",
+            "SELECT * FROM connectby('t', 'id', 'parent', '1', 0) AS t(id int)",
         ] {
             assert_eq!(classify(sql), StatementKind::Other, "{sql}");
+        }
+        // Names that merely start like one are reads.
+        for sql in [
+            "SELECT dblink_id, dblink_queue FROM jobs",
+            "SELECT * FROM pg_file_settings",
+        ] {
+            assert_eq!(classify(sql), StatementKind::Select, "{sql}");
         }
         // Confirm, not Allow — the guard table's `other`.
         let cfg = SafetyConfig::default();
