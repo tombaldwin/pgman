@@ -73,7 +73,7 @@ plus three MEDIUMs and four LOWs, all fixed. Follow-ups are in
 BACKLOG.md → "Patch files at a git ref". Released as **0.5.4**
 (2026-11-16) on Tom's "Ship".
 
-**Unreleased on main (2026-12-02):** the client lead reported that one
+**v0.5.6 (2026-12-04):** the client lead reported that one
 mistyped name locked `execute` out of a database until the MCP server
 restarted; `dump` and `restore` did the same. Now only a Decline is
 final; a wrong name or an untick refuses that call. Four Fable reviews
@@ -92,7 +92,7 @@ whole, notices returned, a dry run in one rolled-back transaction; and
 in `pgman run`, `\set ON_ERROR_STOP on` skipped and an environment's
 connection named through it. Tom then asked for the one-run lift on a
 script (a read-only database, a blocking guard, on the typed name), in
-`pgman run` and MCP `run` both. Waiting on Tom's go for 0.5.6.
+`pgman run` and MCP `run` both. Released as **0.5.6** (2026-12-04) on Tom's "ship".
 
 **v0.5.5 (2026-11-19):** MCP `execute`, one INSERT, UPDATE
 or DELETE confirmed by the operator, asked for by the client lead after
