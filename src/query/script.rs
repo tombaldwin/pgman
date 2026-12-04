@@ -359,6 +359,22 @@ pub fn plan_lifting(
     for seg in &mut p.segments {
         let db = seg.database.clone();
         if safety.profile_for(&db).read_only {
+            // What a read-only session refuses as itself, never as a
+            // setting: a lift of read-only doesn't answer it, as for
+            // execute.
+            if let Some(stmt) = seg.statements.iter().find(|s| {
+                crate::safety::calls_server_control(s)
+                    || crate::safety::mentions_destructive_function(s)
+                    || crate::safety::attempts_read_only_escape(s)
+            }) {
+                return Err(format!(
+                    "{refused}. A one-run lift doesn't answer it: on {db}, which safety.toml keeps \
+                     read-only, the script calls a function that acts on the server (sessions, \
+                     settings, files, replication, WAL or statistics) or lifts the read-only setting \
+                     itself (statement: {})",
+                    crate::batch::terminal_safe(&one_line(stmt, 120))
+                ));
+            }
             lifted.push(format!("{db} is read-only in safety.toml"));
         }
         let writable = writable_for(safety, &db);
@@ -779,6 +795,17 @@ mod tests {
             lifted[1].starts_with("DROP on ledger, blocked by safety.toml"),
             "{lifted:?}"
         );
+        // Nor does a lift of read-only answer what a read-only session
+        // refuses as itself.
+        for sql in [
+            "SELECT pg_terminate_backend(1);\n",
+            "SELECT pg_promote();\n",
+            "DO $$ BEGIN PERFORM pg_reload_conf(); END $$;\n",
+            "SET default_transaction_read_only = off;\ninsert into t values (1);\n",
+        ] {
+            let e = lift(sql).unwrap_err();
+            assert!(e.contains("A one-run lift doesn't answer it"), "{sql}: {e}");
+        }
         // What no setting answers is refused as itself.
         assert!(lift("BEGIN;\nupdate t set a = 1 where id = 1;\n")
             .unwrap_err()

@@ -54,7 +54,9 @@ A database `safety.toml` keeps read-only, or a statement a guard set to
 a warning naming each, and typing the target's name lifts them for this
 one run. `safety.toml` stays as it is, and `--yes` doesn't answer it.
 What the project's `.pgman/pgman.toml` `[safety]` refuses is never
-lifted.
+lifted, and nor, on a read-only database, is a call to a function that
+acts on the server (sessions, settings, files, replication) or a
+statement that turns the read-only setting off.
 
 ## While it runs
 
