@@ -630,11 +630,8 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
         // PL/pgSQL's own statements (IF, RAISE, GET DIAGNOSTICS, PERFORM,
         // assignments, loops), whose words aren't SQL statement words.
         // Any other SQL statement refuses the lift.
-        if let Some(word) = literals.iter().find_map(|l| refused_body_statement(l)) {
-            return Some(match word {
-                _ if word.is_empty() => "has a DO body pgman can't split into statements",
-                _ => "starts a statement in its DO body that isn't a query, DML or PL/pgSQL flow (only SELECT, INSERT, UPDATE, DELETE, MERGE, WITH, VALUES, TABLE, IF, RAISE, GET DIAGNOSTICS, PERFORM, assignments and loops are lifted)",
-            });
+        if literals.iter().any(|l| refused_body_statement(l).is_some()) {
+            return Some("starts a statement in its DO body that isn't a query, DML or PL/pgSQL flow (only SELECT, INSERT, UPDATE, DELETE, MERGE, WITH, VALUES, TABLE, IF, RAISE, GET DIAGNOSTICS, PERFORM, cursor statements, assignments and loops are lifted)");
         }
     }
     None
@@ -644,7 +641,8 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
 /// lift: queries and DML, and the block words PL/pgSQL shares with SQL.
 const BODY_STATEMENTS: &[&str] = &[
     "select", "insert", "update", "delete", "merge", "with", "values", "table", "begin", "end",
-    "declare",
+    "declare", // PL/pgSQL's cursor statements, on a cursor OPENed for a query.
+    "fetch", "move", "close",
 ];
 
 /// The first SQL statement word in `body` (a PL/pgSQL block) that
@@ -654,8 +652,11 @@ const BODY_STATEMENTS: &[&str] = &[
 /// PL/pgSQL's own statements (RAISE, PERFORM, GET, IF, assignments…)
 /// aren't SQL statement words, so pass. Pure.
 fn refused_body_statement(body: &str) -> Option<String> {
-    let mut piece: Vec<String> = Vec::new();
-    let mut pieces: Vec<Vec<String>> = Vec::new();
+    // Each word, and whether `:=` or `=` follows it: an assignment to a
+    // variable, however it is named (`comment := 'x'`), not a statement.
+    let mut piece: Vec<(String, bool)> = Vec::new();
+    let mut pieces: Vec<Vec<(String, bool)>> = Vec::new();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     for sp in crate::safety::scan(body) {
         if sp.kind != crate::safety::SpanKind::Code {
             continue;
@@ -665,26 +666,60 @@ fn refused_body_statement(body: &str) -> Option<String> {
             if n > 0 {
                 pieces.push(std::mem::take(&mut piece));
             }
-            piece.extend(
-                part.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                    .filter(|w| !w.is_empty())
-                    .map(str::to_ascii_lowercase),
-            );
+            let mut rest = part;
+            while let Some(start) = rest.find(is_word) {
+                let after = &rest[start..];
+                let len = after.find(|c: char| !is_word(c)).unwrap_or(after.len());
+                let next = after[len..].trim_start();
+                piece.push((
+                    after[..len].to_ascii_lowercase(),
+                    next.starts_with(":=") || next.starts_with('='),
+                ));
+                rest = &after[len..];
+            }
         }
     }
     pieces.push(piece);
+    // Between DECLARE and its BEGIN are declarations (`comment text;`),
+    // not statements, which PL/pgSQL wouldn't take there anyway.
+    let mut declaring = false;
     for toks in &pieces {
-        let starts = std::iter::once(0).chain(
+        let begin = toks.iter().position(|(w, _)| w == "begin");
+        // DECLARE opens a block: at a statement start only, so a column
+        // named declare doesn't switch the reading off.
+        let opens = toks.first().is_some_and(|(w, _)| w == "declare")
+            || toks.windows(2).any(|w| {
+                w[1].0 == "declare"
+                    && matches!(
+                        w[0].0.as_str(),
+                        "then" | "else" | "loop" | "begin" | "exception"
+                    )
+            });
+        if opens {
+            declaring = true;
+        }
+        let first = match (declaring, begin) {
+            (true, None) => continue,
+            (true, Some(_)) => {
+                declaring = false;
+                None
+            }
+            (false, _) => Some(0),
+        };
+        let starts = first.into_iter().chain(
             toks.iter()
                 .enumerate()
-                .filter(|(_, w)| {
+                .filter(|(_, (w, _))| {
                     matches!(w.as_str(), "then" | "else" | "loop" | "begin" | "exception")
                 })
                 .map(|(i, _)| i + 1),
         );
         for i in starts {
-            let Some(w) = toks.get(i) else { continue };
-            if crate::safety::STATEMENT_KEYWORDS.contains(&w.as_str())
+            let Some((w, assigned)) = toks.get(i) else {
+                continue;
+            };
+            if !assigned
+                && crate::safety::STATEMENT_KEYWORDS.contains(&w.as_str())
                 && !BODY_STATEMENTS.contains(&w.as_str())
             {
                 return Some(w.clone());
@@ -1135,6 +1170,8 @@ mod tests {
             "DO $$ BEGIN NOTIFY ch; END $$;\n",
             "DO $$ BEGIN COMMIT; END $$;\n",
             "DO $$ BEGIN PERFORM 1; EXCEPTION WHEN others THEN LOCK TABLE t; END $$;\n",
+            // A column named declare doesn't hide the statements after it.
+            "DO $$ BEGIN PERFORM 1; SELECT declare INTO v FROM t; TRUNCATE u; END $$;\n",
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ select 1 $$;\n",
             "DO 'BEGIN PERFORM 1; END';\n",
         ] {
@@ -1167,6 +1204,9 @@ mod tests {
              IF total <> 1 THEN RAISE EXCEPTION 'expected 1, got %', total;\n  \
              ELSIF total = 1 THEN RAISE NOTICE 'ok';\n  ELSE NULL;\n  END IF;\n  \
              ASSERT total = 1;\n  PERFORM 1;\nEXCEPTION WHEN others THEN RAISE;\nEND $$;\n",
+            // Cursor statements; variables named like SQL statements.
+            "DO $$ DECLARE c refcursor; v int; comment text; start int := 0; BEGIN \
+             OPEN c FOR SELECT 1; FETCH c INTO v; MOVE c; CLOSE c; comment := 'x'; start = start + 1; END $$;\n",
         ] {
             assert!(lift(sql).is_ok(), "{sql}: {:?}", lift(sql).err());
         }

@@ -65,11 +65,13 @@ procedure the script creates isn't lifted (create it beforehand). A
 and starts each statement with a query or DML (`SELECT`, `INSERT`,
 `UPDATE`, `DELETE`, `MERGE`, `WITH`, `VALUES`, `TABLE`) or PL/pgSQL's
 own statements (`IF`, `RAISE`, `GET DIAGNOSTICS`, `PERFORM`, `ASSERT`,
-assignments, loops); anything else in it (`EXECUTE`, `SET`, `GRANT`,
-`COMMIT`, code defined inside it…) refuses the lift. Otherwise a lift
-lets the script do whatever the database role may (`SET ROLE`,
-`SET session_replication_role` included), as running it with
-`read_only = false` would.
+cursor statements, assignments, loops); anything else in it (`EXECUTE`,
+`SET`, `GRANT`, `COMMIT`, code defined inside it…) refuses the lift.
+`DO LANGUAGE 'plpgsql'`, the language named as a string, is refused
+too; leave the language out. Otherwise a lift lets the script do
+whatever the database role may (`SET ROLE`, `SET
+session_replication_role`, or `set_config` in a `DO` body, included),
+as running it with `read_only = false` would.
 
 ## While it runs
 
