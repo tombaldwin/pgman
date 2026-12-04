@@ -98,7 +98,9 @@ which shows the script's text and where it came from. A protected
 database's script is read at a git `ref`, so what you confirm is a
 committed file; `dry_run` runs it all in one transaction, rolled back.
 A read-only database or a blocking guard is lifted there as here, on the
-typed name, but not for a script too long to show whole. See [MCP](mcp.md).
+typed name. A script over 6000 characters is shown there without its
+comments; one still too long isn't run on a protected database or for a
+lift. See [MCP](mcp.md).
 
 ## Another database: `\c`
 

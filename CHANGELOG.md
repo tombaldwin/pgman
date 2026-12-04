@@ -15,7 +15,9 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   a git `ref` (required for a protected database, so what is confirmed
   is a committed file), or from the working tree. The confirmation shows
   where it came from, the plan, the time limits and the script's text,
-  and exactly that text runs; a script with control characters or
+  and exactly that text runs (a long script's comments left out of the
+  question, never out of the run; one too long to show even so refused
+  on a protected database or for a lift); a script with control characters or
   characters that render as nothing is refused, and one outside ASCII
   is pointed out. The same checks as `pgman run`, a 5 s lock
   timeout, the database's statement timeout capped at 10 minutes, a stop

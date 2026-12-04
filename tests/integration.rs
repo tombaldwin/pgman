@@ -14418,7 +14418,10 @@ fn mcp_run_lifts_read_only_for_one_run_on_the_typed_name() {
     std::fs::write(home.join("a.sql"), format!("INSERT INTO {t} VALUES (1);\n")).unwrap();
     std::fs::write(
         home.join("long.sql"),
-        format!("INSERT INTO {t} VALUES (2);\n-- {}\n", "x".repeat(7000)),
+        format!(
+            "INSERT INTO {t} VALUES (2);\nSELECT '{}';\n",
+            "x".repeat(7000)
+        ),
     )
     .unwrap();
     let mut s = ExecSession::start_with(&home, false);
@@ -14512,6 +14515,20 @@ fn mcp_run_reads_a_protected_databases_script_at_a_ref_and_wants_the_name() {
         format!("INSERT INTO {t} VALUES (1, 'committed');\n"),
     )
     .unwrap();
+    // Long for its header comment; and long for its code.
+    std::fs::write(
+        home.join("fixes/APP-102.sql"),
+        format!(
+            "-- {}\nINSERT INTO {t} VALUES (2, 'commented');\n",
+            "why ".repeat(2000)
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("fixes/long.sql"),
+        format!("INSERT INTO {t} VALUES (3, '{}');\n", "y".repeat(7000)),
+    )
+    .unwrap();
     git(&["add", "fixes"]).unwrap();
     git(&["commit", "-q", "-m", "fix"]).unwrap();
     std::fs::write(
@@ -14568,6 +14585,42 @@ fn mcp_run_reads_a_protected_databases_script_at_a_ref_and_wants_the_name() {
     let rows = on("pgman_test", &format!("SELECT value FROM {t}")).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, String>(0), "committed");
+
+    // A long header comment is left out of the question, and the file
+    // runs as committed.
+    let mut commented = at();
+    commented["path"] = "fixes/APP-102.sql".into();
+    commented["ref"] = "main".into();
+    let (text, is_error, asked) = s.call_tool(
+        6,
+        "run",
+        commented,
+        serde_json::json!({"action": "accept", "content": {"environment": "it-prod"}}),
+    );
+    let message = asked.unwrap();
+    assert!(
+        message.contains("comments and blank lines left out here")
+            && message.contains("VALUES (2, 'commented')")
+            && !message.contains("not shown"),
+        "{message}"
+    );
+    assert!(!is_error, "{text}");
+    // Long code isn't confirmed partly unseen on a protected database.
+    let mut long = at();
+    long["path"] = "fixes/long.sql".into();
+    long["ref"] = "main".into();
+    let (text, is_error, asked) = s.call_tool(7, "run", long, serde_json::json!({}));
+    assert!(asked.is_none());
+    assert!(
+        is_error && text.contains("too long to show the operator whole even without its comments"),
+        "{text}"
+    );
+    assert_eq!(
+        on("pgman_test", &format!("SELECT 1 FROM {t}"))
+            .unwrap()
+            .len(),
+        2
+    );
     s.finish();
     let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }
