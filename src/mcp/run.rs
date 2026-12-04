@@ -7,7 +7,8 @@
 //! runs: its text (up to [`super::tools::CONFIRM_SQL_BUDGET`]; past it,
 //! confirming takes the target's name), where it came from, and the
 //! plan `pgman run` checks ([`crate::script::prepare`]). A protected
-//! database's script is read at a ref: a reviewed, committed file. A
+//! database's script is read at a ref: a committed file, with a note
+//! when the commit is on no remote branch (made here, maybe unpushed). A
 //! text that could show the operator something other than what runs
 //! (control characters, bidirectional overrides, zero-width marks) is
 //! refused. What safety.toml refuses (a read-only database, a blocking

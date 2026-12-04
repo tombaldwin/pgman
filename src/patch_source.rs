@@ -299,6 +299,18 @@ pub fn read_file(
                 return Err(too_big());
             }
             let text = String::from_utf8(bytes).map_err(|_| format!("{path} isn't UTF-8 text"))?;
+            // A commit made here a moment ago reads like a reviewed one.
+            let warnings = match git_out(&top, &["branch", "-r", "--contains", &sha]) {
+                Ok(b) if !b.trim().is_empty() => Vec::new(),
+                Ok(_) => vec![format!(
+                    "{} is on no remote branch: committed here, maybe never pushed or reviewed",
+                    short_sha(&sha)
+                )],
+                Err(_) => vec![format!(
+                    "git couldn't say whether {} is on a remote branch",
+                    short_sha(&sha)
+                )],
+            };
             Ok(FileRead {
                 text,
                 source: Source::Commit {
@@ -306,7 +318,7 @@ pub fn read_file(
                     sha,
                 },
                 path: path.to_string(),
-                warnings: Vec::new(),
+                warnings,
             })
         }
         None => {
@@ -1073,6 +1085,34 @@ mod tests {
 
     fn write(root: &Path, name: &str, text: &str) {
         std::fs::write(root.join("db/patches").join(name), text).unwrap();
+    }
+
+    #[test]
+    fn a_script_at_a_commit_on_no_remote_branch_says_so() {
+        let Some(root) = repo("readfile-ref") else {
+            return;
+        };
+        write(&root, "fix.sql", "select 1;\n");
+        assert!(git(&root, &["add", "."]));
+        assert!(git(&root, &["commit", "-q", "-m", "first"]));
+        let f = read_file(&root, "db/patches/fix.sql", Some("main"), 1024).unwrap();
+        assert_eq!(f.text, "select 1;\n");
+        assert!(
+            f.warnings[0].contains("is on no remote branch"),
+            "{:?}",
+            f.warnings
+        );
+        // A remote-tracking branch holding it: no note.
+        assert!(git(
+            &root,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"]
+        ));
+        let f = read_file(&root, "db/patches/fix.sql", Some("main"), 1024).unwrap();
+        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        assert!(read_file(&root, "db/patches/none.sql", Some("main"), 1024)
+            .unwrap_err()
+            .contains("has no file"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
