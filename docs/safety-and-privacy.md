@@ -59,7 +59,10 @@
   of functions whose *call* is the destructive act —
   `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`,
   `lo_import`, `lo_export`, `pg_read_file`, `pg_read_binary_file`,
-  `pg_ls_dir`, `dblink`, `dblink_exec`. (`COPY … TO/FROM PROGRAM` was
+  `pg_ls_dir`, the large-object writers, every `dblink…` and adminpack
+  `pg_file_…` function, and the built-ins that run a query given as
+  text (`query_to_xml` and its kin, `cursor_to_xml…`, `ts_stat`), whose
+  query no check can read. (`COPY … TO/FROM PROGRAM` was
   already `Other`, being neither a `SELECT` nor recognised DDL.)
   Server-control functions go further: Postgres runs them inside a
   read-only transaction — they steer replication, WAL, backups and

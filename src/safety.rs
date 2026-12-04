@@ -665,16 +665,30 @@ const DESTRUCTIVE_FUNCTIONS: &[&str] = &[
     "pg_read_file",
     "pg_read_binary_file",
     "pg_ls_dir",
-    "dblink",
-    "dblink_exec",
+    // Built-ins that run a query given as text, through SPI: the name
+    // they call is a string literal no check here reads, so they are
+    // EXECUTE spelled as a function.
+    "query_to_xml",
+    "query_to_xmlschema",
+    "query_to_xml_and_xmlschema",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    "ts_stat",
 ];
 
+/// Name families of [`DESTRUCTIVE_FUNCTIONS`], by prefix: dblink's (a
+/// connection of its own, writable whatever this session is, running
+/// SQL text) and adminpack's file writers.
+const DESTRUCTIVE_FAMILIES: &[&str] = &["dblink", "pg_file_"];
+
 /// `true` if `sql`'s code (not its string literals) calls one of
-/// [`DESTRUCTIVE_FUNCTIONS`].
+/// [`DESTRUCTIVE_FUNCTIONS`] or [`DESTRUCTIVE_FAMILIES`].
 pub(crate) fn mentions_destructive_function(sql: &str) -> bool {
     let toks = code_tokens(sql);
-    toks.iter()
-        .any(|t| DESTRUCTIVE_FUNCTIONS.contains(&t.as_str()))
+    toks.iter().any(|t| {
+        DESTRUCTIVE_FUNCTIONS.contains(&t.as_str())
+            || DESTRUCTIVE_FAMILIES.iter().any(|p| t.starts_with(p))
+    })
 }
 
 /// Server-control functions Postgres runs inside a read-only transaction:
@@ -3404,6 +3418,13 @@ mod tests {
             "SELECT pg_read_file('/etc/passwd')",
             "SELECT pg_ls_dir('/')",
             "SELECT * FROM dblink('dbname=x', 'select 1') AS t(a int)",
+            "SELECT dblink_connect('c', 'dbname=postgres')",
+            "SELECT dblink_send_query('c', 'select 1')",
+            "SELECT pg_file_write('/tmp/x', 'y', false)",
+            // These run the query in the string, whatever it calls.
+            "SELECT query_to_xml('select pg_cancel_backend(0)', true, false, '')",
+            "SELECT * FROM ts_stat('select 1')",
+            "SELECT cursor_to_xml('c', 1, true, false, '')",
         ] {
             assert_eq!(classify(sql), StatementKind::Other, "{sql}");
         }
