@@ -441,22 +441,25 @@ impl Server {
         );
         // Its own task: if this call times out, the script still runs to
         // its end or first failure, and is logged.
+        // The outcome is logged there too, so a call cut off by its time
+        // budget still leaves the audit line.
         let report = {
-            let p = p.clone();
+            let (p, source) = (p.clone(), source.clone());
             tokio::spawn(async move {
-                crate::script::execute(
+                let report = crate::script::execute(
                     &p,
                     dry,
                     Some(STATEMENT_CAP_MS),
                     Arc::new(AtomicBool::new(false)),
                     Default::default(),
                 )
-                .await
+                .await;
+                crate::script::audit_outcome(&p, &source, &report);
+                report
             })
             .await
             .map_err(|e| format!("the run task failed: {e}"))?
         };
-        crate::script::audit_outcome(&p, &source, &report);
         Ok(render_run(&p, &file, &report))
     }
 }
