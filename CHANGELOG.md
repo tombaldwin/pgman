@@ -54,6 +54,9 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ### Fixed
 
+- `pgman run` refuses `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN` outside
+  a transaction before anything runs, as the server would refuse it
+  partway through.
 - `pgman run` named by a connection that an environment lists is
   refused, saying to name it `ENV/SERVER/DATABASE`, as `pgman execute`
   is: named alone, that environment's safety.toml entries didn't apply.

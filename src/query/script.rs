@@ -271,11 +271,16 @@ pub fn plan(
                     }
                 }
                 TxEffect::Commit | TxEffect::Rollback => open_since = None,
+                TxEffect::Chain(_) if open_since.is_none() => {
+                    // The server refuses it there; a dry run, inside a
+                    // transaction of pgman's, would have it commit that.
+                    return Err(format!(
+                        "statement {index} is COMMIT or ROLLBACK AND CHAIN outside a transaction, which the server refuses"
+                    ));
+                }
                 TxEffect::Chain(_) => {
-                    if open_since.is_some() {
-                        transactions += 1;
-                        open_since = Some(index);
-                    }
+                    transactions += 1;
+                    open_since = Some(index);
                 }
                 TxEffect::None if open_since.is_none() => autocommit += 1,
                 TxEffect::None => {}
@@ -535,9 +540,9 @@ pub fn dry_steps(stmt: &str, open: bool) -> Vec<String> {
             v.push(save);
             v
         }
-        // Outside a transaction the server refuses AND CHAIN; so does
-        // the savepoint's release, there being none.
-        (TxEffect::Chain(_), false) => vec![stmt.to_string()],
+        // Outside a transaction [`plan`] refuses AND CHAIN; sent here it
+        // would end the dry run's own transaction, committing it.
+        (TxEffect::Chain(_), false) => vec![],
         _ => vec![stmt.to_string()],
     }
 }
@@ -739,6 +744,25 @@ mod tests {
     }
 
     #[test]
+    fn and_chain_outside_a_transaction_is_refused() {
+        for sql in [
+            "BEGIN;\nCOMMIT;\nCOMMIT AND CHAIN;\nCOMMIT;\n",
+            "END AND CHAIN;\nCOMMIT;\n",
+            "rollback and chain;\ncommit;\n",
+        ] {
+            let e = plan(&writable(), "ledger", &split(sql).unwrap()).unwrap_err();
+            assert!(e.contains("AND CHAIN outside a transaction"), "{sql}: {e}");
+        }
+        let p = plan(
+            &writable(),
+            "ledger",
+            &split("BEGIN;\nCOMMIT AND CHAIN;\nCOMMIT;\n").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p.transactions, 2);
+    }
+
+    #[test]
     fn a_lift_answers_read_only_and_blocking_guards_and_nothing_else() {
         let personal = crate::safety::SafetyConfig::parse_personal(
             "[default]\nread_only = true\n[default.guards]\ndrop = \"block\"\n",
@@ -791,6 +815,8 @@ mod tests {
             ])
         );
         assert_eq!(dry_steps("end", false), sp(&[]));
+        assert_eq!(dry_steps("COMMIT AND CHAIN", false), sp(&[]));
+        assert_eq!(dry_steps("END AND CHAIN", false), sp(&[]));
         assert_eq!(
             dry_steps("ROLLBACK", true),
             sp(&[

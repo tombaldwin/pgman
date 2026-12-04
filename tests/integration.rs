@@ -14279,12 +14279,21 @@ fn mcp_run_shows_the_script_runs_it_once_confirmed_and_returns_its_notices() {
             Some(format!("VACUUM {t};\n")),
             "can't be dry-run",
         ),
+        // A dry run would have this commit its own transaction.
+        (
+            11,
+            "chain.sql",
+            Some(format!(
+                "BEGIN;\nUPDATE {t} SET value = 'c' WHERE id = 2;\nCOMMIT;\nCOMMIT AND CHAIN;\nCOMMIT;\n"
+            )),
+            "AND CHAIN outside a transaction",
+        ),
     ] {
         if let Some(b) = body {
             std::fs::write(home.join(path), b).unwrap();
         }
         let mut args = at(path);
-        if path == "vac.sql" {
+        if path == "vac.sql" || path == "chain.sql" {
             args["dry_run"] = true.into();
         }
         let (text, is_error, asked) = s.call_tool(id, "run", args, serde_json::json!({}));
