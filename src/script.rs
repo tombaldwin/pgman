@@ -169,7 +169,8 @@ fn segment_target(
 
 /// The key of a safety.toml entry for `db` under an environment other
 /// than `env` (`OTHER/db`, `OTHER/SERVER/db`), when `env` has none of
-/// its own for it. Pure.
+/// its own for it, nor a bare `db` entry (which applies under any
+/// scope). Pure.
 pub fn foreign_entry(safety: &crate::safety::SafetyConfig, env: &str, db: &str) -> Option<String> {
     let under = |key: &str| -> Option<String> {
         let parts: Vec<&str> = key.split('/').collect();
@@ -180,7 +181,10 @@ pub fn foreign_entry(safety: &crate::safety::SafetyConfig, env: &str, db: &str) 
     };
     let mut keys: Vec<&String> = safety.databases.keys().collect();
     keys.sort();
-    if keys.iter().any(|k| under(k).as_deref() == Some(env)) {
+    if keys
+        .iter()
+        .any(|k| k.as_str() == db || under(k).as_deref() == Some(env))
+    {
         return None;
     }
     keys.into_iter()
@@ -879,6 +883,12 @@ mod tests {
             Some("dev/ledgerlog")
         );
         assert_eq!(foreign_entry(&safety, "dev", "other"), None);
+        // A bare entry applies under dev's scope: dev has one.
+        let bare = crate::safety::SafetyConfig::parse_personal(
+            "[databases.ledger]\nread_only = false\n[databases.\"prod/ledger\"]\nread_only = true\n",
+        )
+        .0;
+        assert_eq!(foreign_entry(&bare, "dev", "ledger"), None);
     }
 
     #[test]
