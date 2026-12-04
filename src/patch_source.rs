@@ -185,6 +185,185 @@ pub fn read(dir: &Path, git_ref: Option<&str>) -> Result<Snapshot, String> {
     }
 }
 
+/// One file, read once for running, and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRead {
+    pub text: String,
+    pub source: Source,
+    /// The path as given, for people.
+    pub path: String,
+    /// What the reader should know: a working-tree file with changes
+    /// not committed, or outside any repository.
+    pub warnings: Vec<String>,
+}
+
+impl FileRead {
+    /// `fix.sql at demo-12 (5a17c0de2)`, `fix.sql in the working tree`.
+    /// Pure.
+    pub fn describe(&self) -> String {
+        match &self.source {
+            Source::WorkTree => format!("{} in the working tree", self.path),
+            s => format!("{} at {}", self.path, s.describe()),
+        }
+    }
+}
+
+/// `path` as a relative path inside a directory: its `/`-separated
+/// parts, none of them empty, `.` or `..`, and no control characters;
+/// absolute paths are refused. Pure.
+pub fn check_rel_path(path: &str) -> Result<Vec<&str>, String> {
+    if path.is_empty() {
+        return Err("path is empty".to_string());
+    }
+    if path.starts_with('/') || path.contains('\\') {
+        return Err(format!(
+            "path {path:?} must be relative to the server's working directory, with / between parts"
+        ));
+    }
+    if path.chars().any(char::is_control) {
+        return Err(format!("path {path:?} contains a control character"));
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return Err(format!(
+            "path {path:?} has an empty, . or .. part: name the file inside the server's working directory"
+        ));
+    }
+    Ok(parts)
+}
+
+/// The file at `path` inside `root` (relative, [`check_rel_path`]): at
+/// `git_ref`'s commit when given, a plain file in the tree there; else
+/// from the working tree, where it must resolve (symlinks followed) to a
+/// file inside `root`. UTF-8, and at most `max` bytes. Blocking: git runs.
+pub fn read_file(
+    root: &Path,
+    path: &str,
+    git_ref: Option<&str>,
+    max: usize,
+) -> Result<FileRead, String> {
+    let parts = check_rel_path(path)?;
+    let rel = parts.join("/");
+    let too_big = || format!("{path} is bigger than a script pgman reads ({max} bytes)");
+    match git_ref {
+        Some(r) => {
+            check_ref(r)?;
+            let (top, prefix) = repo_of(root)?.ok_or_else(|| {
+                format!(
+                    "{} isn't inside a git repository, so there is no ref {r:?} to read {path} at",
+                    root.display()
+                )
+            })?;
+            let sha = resolve_commit(&top, r)?;
+            let full = format!("{prefix}{rel}");
+            let out = crate::util::git()
+                .arg("-C")
+                .arg(&top)
+                .args(["ls-tree", "-z", &sha, "--", &full])
+                .output()
+                .map_err(|e| format!("cannot run git: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git ls-tree {}: {}",
+                    short_sha(&sha),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let entries = parse_ls_tree(&out.stdout, "")?;
+            let at = Source::Commit {
+                git_ref: r.to_string(),
+                sha: sha.clone(),
+            }
+            .describe();
+            let entry = match entries.as_slice() {
+                [e] if e.name == full => e.clone(),
+                _ => return Err(format!("{at} has no file {path}")),
+            };
+            if entry.kind != "blob" || !(entry.mode == "100644" || entry.mode == "100755") {
+                return Err(format!(
+                    "{path} at {at} is not a plain file (mode {})",
+                    entry.mode
+                ));
+            }
+            let named = TreeEntry {
+                name: path.to_string(),
+                ..entry
+            };
+            let bytes = cat_blobs(&top, std::slice::from_ref(&named))?
+                .pop()
+                .ok_or_else(|| format!("git cat-file returned nothing for {path}"))?;
+            if bytes.len() > max {
+                return Err(too_big());
+            }
+            let text = String::from_utf8(bytes).map_err(|_| format!("{path} isn't UTF-8 text"))?;
+            Ok(FileRead {
+                text,
+                source: Source::Commit {
+                    git_ref: r.to_string(),
+                    sha,
+                },
+                path: path.to_string(),
+                warnings: Vec::new(),
+            })
+        }
+        None => {
+            let root_abs = root
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+            let abs = root_abs
+                .join(&rel)
+                .canonicalize()
+                .map_err(|e| format!("cannot read {path}: {e}"))?;
+            if !abs.starts_with(&root_abs) {
+                return Err(format!(
+                    "{path} leads outside the server's working directory ({})",
+                    root_abs.display()
+                ));
+            }
+            if !abs.is_file() {
+                return Err(format!("{path} is not a file"));
+            }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&abs)
+                .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
+                .map_err(|e| format!("cannot read {path}: {e}"))?;
+            if bytes.len() > max {
+                return Err(too_big());
+            }
+            let text = String::from_utf8(bytes).map_err(|_| format!("{path} isn't UTF-8 text"))?;
+            let warnings = match repo_of(&root_abs) {
+                Ok(Some((top, _))) => {
+                    let inside = abs
+                        .strip_prefix(&top)
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    match inside.map(|p| git_out(&top, &["status", "--porcelain", "--", &p])) {
+                        Some(Ok(st)) if st.trim().is_empty() => Vec::new(),
+                        Some(Ok(_)) => vec![format!(
+                            "{path} has changes not committed: what runs is the file as it is now"
+                        )],
+                        _ => vec![format!(
+                            "git couldn't say whether {path} has changes not committed"
+                        )],
+                    }
+                }
+                Ok(None) => vec![format!("{path} isn't in a git repository")],
+                Err(e) => vec![format!("{path} is in a checkout git couldn't read: {e}")],
+            };
+            Ok(FileRead {
+                text,
+                source: Source::WorkTree,
+                path: path.to_string(),
+                warnings,
+            })
+        }
+    }
+}
+
 fn display_prefix(prefix: &str) -> &str {
     match prefix.trim_end_matches('/') {
         "" => ".",
@@ -624,6 +803,55 @@ pub fn branch_warnings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_relative_and_stays_where_it_is_named() {
+        assert_eq!(
+            check_rel_path("fixes/APP-101.sql").unwrap(),
+            ["fixes", "APP-101.sql"]
+        );
+        for bad in [
+            "",
+            "/etc/x.sql",
+            "../x.sql",
+            "a/../../x.sql",
+            "a//b.sql",
+            "./x.sql",
+            "a\\b.sql",
+            "a\nb.sql",
+        ] {
+            assert!(check_rel_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_working_tree_file_is_read_whole_and_never_from_outside_the_root() {
+        let base = std::env::temp_dir().join(format!("pgman-readfile-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("fixes")).unwrap();
+        std::fs::write(root.join("fixes/a.sql"), "select 1;\n").unwrap();
+        std::fs::write(base.join("outside.sql"), "select 2;\n").unwrap();
+        let f = read_file(&root, "fixes/a.sql", None, 1024).unwrap();
+        assert_eq!(f.text, "select 1;\n");
+        assert_eq!(f.describe(), "fixes/a.sql in the working tree");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("outside.sql"), root.join("out.sql")).unwrap();
+            let e = read_file(&root, "out.sql", None, 1024).unwrap_err();
+            assert!(e.contains("leads outside"), "{e}");
+        }
+        assert!(read_file(&root, "fixes", None, 1024)
+            .unwrap_err()
+            .contains("not a file"));
+        assert!(read_file(&root, "fixes/a.sql", None, 4)
+            .unwrap_err()
+            .contains("bigger"));
+        std::fs::write(root.join("b.sql"), [0xff, 0xfe]).unwrap();
+        assert!(read_file(&root, "b.sql", None, 1024)
+            .unwrap_err()
+            .contains("UTF-8"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
