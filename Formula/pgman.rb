@@ -13,7 +13,7 @@
 class Pgman < Formula
   desc "k9s-style terminal UI for PostgreSQL"
   homepage "https://github.com/tombaldwin/pgman"
-  version "0.5.5"
+  version "0.5.6"
   license "MIT OR Apache-2.0"
 
   # pgman dump and restore run pg_dump and pg_restore, from libpq. It is
@@ -23,18 +23,18 @@ class Pgman < Formula
   if OS.mac?
     if Hardware::CPU.arm?
       url "https://github.com/tombaldwin/pgman/releases/download/v#{version}/pgman-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "21d9854b24297b84d7c2d61e0d29b874850d2c7682530c55e687dcf98a479634"
+      sha256 "37a29d393a3a55cb797d1af936d2a906bff8e5a7b7eac1a27a6bfd618d3a4200"
     else
       url "https://github.com/tombaldwin/pgman/releases/download/v#{version}/pgman-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "d7fa9e9aac52d6086e290eecb665a4985556689032d6491b4bcd1037d9a2fce4"
+      sha256 "a8b938691caf8b9a75dff4e27ad9a06b1d35508efb8713276ccb305e566fe4a7"
     end
   elsif OS.linux?
     if Hardware::CPU.arm?
       url "https://github.com/tombaldwin/pgman/releases/download/v#{version}/pgman-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "d4fa3b75c2ee78c801ff01247fa81fb7a251041e1db7bce18e7dd764a322b886"
+      sha256 "0d58ad3dde2cb5113473c662419466e03026ff9317f02990d9fe5c6156660392"
     else
       url "https://github.com/tombaldwin/pgman/releases/download/v#{version}/pgman-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "bb1cf596178b66b259f2817850d03156d7942f6aeb26a9bd8c17e7c26f6610d1"
+      sha256 "63be1c066aaad849fecd3efa7a14508cfb01c22a9ecddd4f1bfa1378f2656a79"
     end
   end
 
