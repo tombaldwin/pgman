@@ -7,10 +7,11 @@ window: PLAN.md — an item lives in exactly one of the two.
 
 ### MCP run — follow-ups (2026-12-04)
 
-- **Lifting safety.toml for one MCP run.** `execute` and `apply_patches`
-  let the operator lift a read-only database or a blocking guard for
-  one run by typing the name; `run` doesn't (the operator uses `pgman
-  run` at a terminal). Tom's call whether a script should get the same.
+- **Lifting safety.toml for one script run.** `execute` and
+  `apply_patches` let the operator lift a read-only database or a
+  blocking guard for one run by typing the name; a script can't, over
+  MCP or in `pgman run`: the operator changes safety.toml. Tom's call
+  whether a script should get the one-run lift.
 - **A script's notices are queued unbounded while one statement runs.**
   `run` keeps 200 and counts the rest, but a `DO` loop that raises a
   notice per row queues them all in memory until the statement ends.
