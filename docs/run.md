@@ -75,6 +75,22 @@ If a statement fails, the script stops there and pgman says:
 Ctrl-C cancels the running statement on the server and reports the same
 way.
 
+What the server says while the script runs (`RAISE NOTICE` from a `DO`
+block's checks, warnings) goes to stderr when it finishes, each with the
+statement it came during.
+
+The confirmation and the outcome go in pgman's log (`pgman::run`): the
+target, the file, how it was confirmed, and what ran.
+
+## From an agent: MCP `run`
+
+An agent connected to `pgman mcp serve` can ask to run a script with the
+`run` tool; it runs only once you confirm it in the client's prompt,
+which shows the script's text and where it came from. A protected
+database's script is read at a git `ref`, so what you confirm is a
+committed file; `dry_run` runs it all in one transaction, rolled back.
+Nothing lifts `safety.toml` there. See [MCP](mcp.md).
+
 ## Another database: `\c`
 
 `\c DATABASE` (or `\connect`) on a line of its own switches the rest of

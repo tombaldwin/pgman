@@ -14093,8 +14093,19 @@ impl ExecSession {
         args: serde_json::Value,
         answer: serde_json::Value,
     ) -> (String, bool, Option<String>) {
+        self.call_tool(id, "execute", args, answer)
+    }
+
+    /// [`ExecSession::call`] for the tool `name`.
+    fn call_tool(
+        &mut self,
+        id: u64,
+        name: &str,
+        args: serde_json::Value,
+        answer: serde_json::Value,
+    ) -> (String, bool, Option<String>) {
         use std::io::Write;
-        writeln!(self.stdin, "{}", tool_call(id, "execute", args)).unwrap();
+        writeln!(self.stdin, "{}", tool_call(id, name, args)).unwrap();
         let frame = self.next();
         if frame["method"] != "elicitation/create" {
             let (text, is_error) = reply(&[frame], id);
@@ -14125,6 +14136,329 @@ fn value_of(t: &str, id: i64) -> Option<String> {
     .unwrap()
     .first()
     .map(|r| r.get(0))
+}
+
+/// MCP `run` shows the operator the script and runs it once confirmed:
+/// a dry run rolls it back, the server's notices come back with the
+/// statement they came during, an assert that fails stops it and rolls
+/// back its transaction, and what could mislead the operator or can't
+/// be dry-run is refused before anything is asked. An untick refuses
+/// that call; a Decline is final.
+#[test]
+fn mcp_run_shows_the_script_runs_it_once_confirmed_and_returns_its_notices() {
+    let home = scratch_home("mcp-run", WRITABLE_PROFILE);
+    let t = it_name("mcprun");
+    let _ = on("pgman_test", &format!("DROP TABLE IF EXISTS {t}"));
+    on(
+        "pgman_test",
+        &format!("CREATE TABLE {t} (id int PRIMARY KEY, value text)"),
+    )
+    .unwrap();
+    on(
+        "pgman_test",
+        &format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b')"),
+    )
+    .unwrap();
+    let fix = format!(
+        "\\set ON_ERROR_STOP on\nBEGIN;\nCREATE TEMP TABLE want ON COMMIT DROP AS SELECT 1 AS id;\n\
+         DO $$\nDECLARE n int;\nBEGIN\n  UPDATE {t} SET value = 'z' WHERE id IN (SELECT id FROM want);\n  \
+         GET DIAGNOSTICS n = ROW_COUNT;\n  IF n <> 1 THEN RAISE EXCEPTION 'expected 1 row, got %', n; END IF;\n  \
+         RAISE NOTICE 'updated % row(s)', n;\nEND $$;\nCOMMIT;\n"
+    );
+    std::fs::write(home.join("fix.sql"), &fix).unwrap();
+    let mut s = ExecSession::start_with(&home, false);
+    let at = |path: &str| serde_json::json!({"environment": "it-dev", "server": "local", "database": "pgman_test", "path": path});
+    let tick = serde_json::json!({"action": "accept", "content": {"run": true}});
+
+    let mut dry = at("fix.sql");
+    dry["dry_run"] = true.into();
+    let (text, is_error, asked) = s.call_tool(2, "run", dry, tick.clone());
+    let message = asked.expect("a dry run is asked");
+    assert!(
+        message.starts_with("DRY-RUN fix.sql in the working tree on "),
+        "{message}"
+    );
+    assert!(message.contains("1 transaction(s)"), "{message}");
+    assert!(message.contains("capped at 10m over MCP"), "{message}");
+    assert!(
+        message.contains("RAISE NOTICE 'updated % row(s)', n;"),
+        "the text is shown: {message}"
+    );
+    assert!(!is_error, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["ok"], true, "{text}");
+    assert_eq!(v["dry_run"], true, "{text}");
+    assert!(
+        v["summary"].as_str().unwrap().contains("all rolled back"),
+        "{text}"
+    );
+    assert!(
+        v["notices"][0]["notice"]
+            .as_str()
+            .unwrap()
+            .contains("updated 1 row(s)"),
+        "{text}"
+    );
+    assert_eq!(
+        value_of(&t, 1).as_deref(),
+        Some("a"),
+        "a dry run keeps nothing"
+    );
+
+    let (text, is_error, asked) = s.call_tool(3, "run", at("fix.sql"), tick.clone());
+    assert!(asked
+        .unwrap()
+        .starts_with("Run fix.sql in the working tree ONCE on "));
+    assert!(!is_error, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["ok"], true, "{text}");
+    assert_eq!(
+        v["statements_run"][0]["statements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4,
+        "{text}"
+    );
+    assert!(
+        v["notices"][0]["during"]
+            .as_str()
+            .unwrap()
+            .starts_with("DO $$"),
+        "{text}"
+    );
+    assert_eq!(value_of(&t, 1).as_deref(), Some("z"));
+
+    // An assert that fails stops it; its transaction rolls back.
+    std::fs::write(
+        home.join("bad.sql"),
+        format!(
+            "BEGIN;\nUPDATE {t} SET value = 'y' WHERE id = 2;\n\
+             DO $$ BEGIN RAISE EXCEPTION 'expected 5 rows'; END $$;\nCOMMIT;\n"
+        ),
+    )
+    .unwrap();
+    let (text, is_error, _) = s.call_tool(4, "run", at("bad.sql"), tick.clone());
+    assert!(!is_error, "a stopped script is a result: {text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["ok"], false, "{text}");
+    assert!(
+        v["failed"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected 5 rows"),
+        "{text}"
+    );
+    assert!(
+        v["summary"].as_str().unwrap().contains("rolled back"),
+        "{text}"
+    );
+    assert_eq!(value_of(&t, 2).as_deref(), Some("b"));
+
+    // Refused before anything is asked.
+    for (id, path, body, why) in [
+        (5, "../x.sql", None, "empty, . or .. part"),
+        (
+            6,
+            "hidden.sql",
+            Some(format!("UPDATE {t} SET value = 'q' WHERE id = 2;\x1b[1A\n")),
+            "could make what the operator is shown differ",
+        ),
+        (
+            7,
+            "vac.sql",
+            Some(format!("VACUUM {t};\n")),
+            "can't be dry-run",
+        ),
+    ] {
+        if let Some(b) = body {
+            std::fs::write(home.join(path), b).unwrap();
+        }
+        let mut args = at(path);
+        if path == "vac.sql" {
+            args["dry_run"] = true.into();
+        }
+        let (text, is_error, asked) = s.call_tool(id, "run", args, serde_json::json!({}));
+        assert!(asked.is_none(), "{path}: nothing asked");
+        assert!(is_error && text.contains(why), "{path}: {text}");
+    }
+
+    // An untick runs nothing and may be asked again; a Decline is final.
+    let (text, is_error, asked) = s.call_tool(
+        8,
+        "run",
+        at("fix.sql"),
+        serde_json::json!({"action": "accept", "content": {"run": false}}),
+    );
+    assert!(asked.is_some());
+    assert!(
+        is_error && text.contains("only if the operator asks to retry"),
+        "{text}"
+    );
+    let (text, is_error, asked) = s.call_tool(
+        9,
+        "run",
+        at("fix.sql"),
+        serde_json::json!({"action": "decline"}),
+    );
+    assert!(asked.is_some(), "an untick isn't final");
+    assert!(is_error && text.contains("That answer is final"), "{text}");
+    let (text, is_error, asked) = s.call_tool(10, "run", at("fix.sql"), tick);
+    assert!(asked.is_none(), "a decline is final");
+    assert!(
+        is_error && text.contains("declined a script for that database"),
+        "{text}"
+    );
+    s.finish();
+    let _ = on("pgman_test", &format!("DROP TABLE {t}"));
+}
+
+/// Two `run` calls at once: one is asked, the other refused. And
+/// safety.toml changed while the operator reads stops the run: the plan
+/// is made again after the answer.
+#[test]
+fn mcp_run_asks_one_question_at_a_time_and_checks_again_after_the_answer() {
+    use std::io::Write;
+    let home = scratch_home("mcp-run-turn", WRITABLE_PROFILE);
+    let t = it_name("mcprunturn");
+    let _ = on("pgman_test", &format!("DROP TABLE IF EXISTS {t}"));
+    on("pgman_test", &format!("CREATE TABLE {t} (id int)")).unwrap();
+    std::fs::write(home.join("a.sql"), format!("INSERT INTO {t} VALUES (1);\n")).unwrap();
+    let mut s = ExecSession::start_with(&home, false);
+    let at = serde_json::json!({"environment": "it-dev", "server": "local", "database": "pgman_test", "path": "a.sql"});
+    writeln!(s.stdin, "{}", tool_call(2, "run", at.clone())).unwrap();
+    writeln!(s.stdin, "{}", tool_call(3, "run", at)).unwrap();
+    let (mut question, mut refused) = (None, None);
+    while question.is_none() || refused.is_none() {
+        let frame = s.next();
+        if frame["method"] == "elicitation/create" {
+            assert!(question.is_none(), "a second question: {frame}");
+            question = Some(frame);
+        } else {
+            let (text, is_error) =
+                reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
+            assert!(
+                is_error && text.contains("another run is being planned or waits"),
+                "{text}"
+            );
+            refused = Some(frame);
+        }
+    }
+    // While the operator reads, the database becomes read-only.
+    std::fs::remove_file(home.join(".config/pgman/safety.toml")).unwrap();
+    let question = question.unwrap();
+    writeln!(
+        s.stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": question["id"], "result": {"action": "accept", "content": {"run": true}}})
+    )
+    .unwrap();
+    let frame = s.next();
+    let (text, is_error) = reply(std::slice::from_ref(&frame), frame["id"].as_u64().unwrap());
+    assert!(
+        is_error
+            && text.contains("nothing run: checked again after the answer")
+            && text.contains("read-only"),
+        "{text}"
+    );
+    assert!(on("pgman_test", &format!("SELECT 1 FROM {t}"))
+        .unwrap()
+        .is_empty());
+    s.finish();
+    let _ = on("pgman_test", &format!("DROP TABLE {t}"));
+}
+
+/// A protected database's script is read at a git ref, and what runs is
+/// the committed file, not the working tree's edit; it is confirmed by
+/// typing the name.
+#[test]
+fn mcp_run_reads_a_protected_databases_script_at_a_ref_and_wants_the_name() {
+    let home = scratch_home("mcp-run-ref", WRITABLE_PROFILE);
+    let t = it_name("mcprunref");
+    let _ = on("pgman_test", &format!("DROP TABLE IF EXISTS {t}"));
+    on(
+        "pgman_test",
+        &format!("CREATE TABLE {t} (id int, value text)"),
+    )
+    .unwrap();
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&home)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.test")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.test")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    if git(&["init", "-q", "-b", "main"]).is_none() {
+        eprintln!("skipped: no git");
+        return;
+    }
+    std::fs::create_dir_all(home.join("fixes")).unwrap();
+    std::fs::write(
+        home.join("fixes/APP-101.sql"),
+        format!("INSERT INTO {t} VALUES (1, 'committed');\n"),
+    )
+    .unwrap();
+    git(&["add", "fixes"]).unwrap();
+    git(&["commit", "-q", "-m", "fix"]).unwrap();
+    std::fs::write(
+        home.join("fixes/APP-101.sql"),
+        format!("INSERT INTO {t} VALUES (1, 'edited');\n"),
+    )
+    .unwrap();
+    let mut s = ExecSession::start(&home);
+    let at = || serde_json::json!({"environment": "it-prod", "server": "local", "database": "pgman_test", "path": "fixes/APP-101.sql"});
+
+    let (text, is_error, asked) = s.call_tool(2, "run", at(), serde_json::json!({}));
+    assert!(asked.is_none());
+    assert!(
+        is_error && text.contains("is protected: its script is read at a git ref"),
+        "{text}"
+    );
+
+    let mut pinned = at();
+    pinned["ref"] = "main".into();
+    let (text, is_error, asked) = s.call_tool(
+        3,
+        "run",
+        pinned.clone(),
+        serde_json::json!({"action": "accept", "content": {"environment": "it-dev"}}),
+    );
+    let message = asked.unwrap();
+    assert!(message.contains("fixes/APP-101.sql at main ("), "{message}");
+    assert!(message.contains("Type it-prod to confirm"), "{message}");
+    assert!(
+        message.contains("'committed'") && !message.contains("'edited'"),
+        "{message}"
+    );
+    assert!(is_error && text.contains("doesn't match it-prod"), "{text}");
+    assert!(on("pgman_test", &format!("SELECT 1 FROM {t}"))
+        .unwrap()
+        .is_empty());
+
+    let (text, is_error, _) = s.call_tool(
+        4,
+        "run",
+        pinned,
+        serde_json::json!({"action": "accept", "content": {"environment": "it-prod"}}),
+    );
+    assert!(!is_error, "{text}");
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["ok"], true, "{text}");
+    assert_eq!(v["commit"].as_str().map(str::len), Some(40), "{text}");
+    let rows = on("pgman_test", &format!("SELECT value FROM {t}")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "committed");
+    s.finish();
+    let _ = on("pgman_test", &format!("DROP TABLE {t}"));
 }
 
 /// `execute` counts the rows an UPDATE changes and reads what it

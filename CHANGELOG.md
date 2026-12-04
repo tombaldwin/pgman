@@ -6,6 +6,27 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ## [Unreleased]
 
+### Added
+
+- MCP `run`: a data-fix script with its own transactions (`BEGIN …
+  COMMIT`, `DO` blocks that assert and `RAISE`, temp tables), run as
+  `pgman run` runs it, once the operator confirms through elicitation.
+  The script is a file in the server's working directory, read once: at
+  a git `ref` (required for a protected database, so what is confirmed
+  is a committed file), or from the working tree. The confirmation shows
+  where it came from, the plan, the time limits and the script's text,
+  and exactly that text runs; a script with control or invisible
+  characters is refused. The same checks as `pgman run`, a 5 s lock
+  timeout, the database's statement timeout capped at 10 minutes, a stop
+  at the first failure with the open transaction rolled back. The result
+  lists the statements run and the server's notices during each.
+  `dry_run` runs it all in one transaction, the script's own as
+  savepoints, and rolls it back. Nothing lifts `safety.toml` over MCP. A
+  Decline is final for the database; one question at a time.
+- `pgman run` prints the server's notices (`RAISE NOTICE`…) with the
+  statement each came during, and logs who confirmed the script and what
+  it did (`pgman::run`).
+
 ### Changed
 
 - Encrypted dumps use post-quantum age keys (`age1pq1…`). `pgman key

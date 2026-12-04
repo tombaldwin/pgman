@@ -13,17 +13,19 @@
 //!   carries a CAVEATS paragraph naming what the tool cannot see.
 //!
 //! `query` never writes, and `--allow-writes` is refused at startup
-//! rather than accepted and ignored. Five tools write: `environments_save`
+//! rather than accepted and ignored. Six tools write: `environments_save`
 //! appends discovered environments to the operator's `environments.toml`;
 //! `apply_patches` runs an environment's pending patches, `execute` one
-//! INSERT, UPDATE or DELETE on an environment's database, `dump` writes a
-//! dump file in the working directory and `restore` restores one into a
-//! local database, each once the operator confirms through elicitation
-//! (`dumps`). `--read-only` refuses all five.
+//! INSERT, UPDATE or DELETE on an environment's database, `run` a script
+//! with its own transactions (`run`), `dump` writes a dump file in the
+//! working directory and `restore` restores one into a local database,
+//! each once the operator confirms through elicitation (`dumps`).
+//! `--read-only` refuses all six.
 
 pub mod connections;
 pub mod describe;
 pub mod dumps;
+pub mod run;
 pub mod stats;
 pub mod tools;
 
@@ -134,6 +136,10 @@ pub struct Server {
     /// none is asked before the answer it should carry a note of, or
     /// meet the decline of, is known.
     pub(crate) execute_turn: tokio::sync::Mutex<()>,
+    /// The same for `run`.
+    pub(crate) run_turn: tokio::sync::Mutex<()>,
+    /// The endpoints of databases the operator declined a `run` for.
+    declined_run: Mutex<std::collections::HashSet<String>>,
     /// (environment, server, database) → the ref a confirmed dry run read
     /// its patches at, and the commit it resolved to: an apply at the
     /// same ref must find the same commit.
@@ -162,6 +168,8 @@ impl Server {
             declined_endpoints: Mutex::new(std::collections::HashSet::new()),
             unconfirmed_execute: Mutex::new(std::collections::HashMap::new()),
             execute_turn: tokio::sync::Mutex::new(()),
+            run_turn: tokio::sync::Mutex::new(()),
+            declined_run: Mutex::new(std::collections::HashSet::new()),
             dry_runs: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -174,6 +182,18 @@ impl Server {
 
     pub(crate) fn dry_run_of(&self, key: &PatchKey) -> Option<(String, String)> {
         self.dry_runs.lock().ok()?.get(key).cloned()
+    }
+
+    pub(crate) fn remember_run_decline(&self, endpoint: &str) {
+        if let Ok(mut d) = self.declined_run.lock() {
+            d.insert(endpoint.to_string());
+        }
+    }
+
+    /// Whether the operator declined a `run` for the database at
+    /// `endpoint` this session, however it was named.
+    pub(crate) fn run_declined(&self, endpoint: &str) -> bool {
+        self.declined_run.lock().is_ok_and(|d| d.contains(endpoint))
     }
 
     pub(crate) fn remember_decline(&self, environment: &str, server: &str, database: &str) {
@@ -454,9 +474,9 @@ pub fn instructions(opts: &Opts) -> String {
         "Connections discovered in the working directory are listed but refused; the operator allows them with --project-connections."
     };
     let save = if opts.read_only {
-        "environments_save, apply_patches, execute, dump and restore are refused (--read-only)."
+        "environments_save, apply_patches, execute, run, dump and restore are refused (--read-only)."
     } else {
-        "environments_save appends to the operator's environments.toml: show them the proposal's toml and notes first. apply_patches, execute and restore are the tools that write to a database, and dump writes a copy of one to a file: each asks the operator to confirm through elicitation, so call them only when the operator asked for that."
+        "environments_save appends to the operator's environments.toml: show them the proposal's toml and notes first. apply_patches, execute, run and restore are the tools that write to a database, and dump writes a copy of one to a file: each asks the operator to confirm through elicitation, so call them only when the operator asked for that."
     };
     format!(
         "pgman {} — Postgres access through pgman's safety rails. This describes THIS build.\n\n\

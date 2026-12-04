@@ -84,8 +84,13 @@ question tells the agent nothing was remembered. Then RUSTSEC-2026-0620
 turned cargo-deny red; Tom chose to move rather than ignore it: age
 0.13, dumps encrypted to post-quantum keys, classic keys opening old
 dumps only and refused as a dump's key (a Fable review: one MEDIUM, the
-CloudWatch batch size, and LOWs, all fixed). Waiting on Tom's go for
-0.5.6.
+CloudWatch batch size, and LOWs, all fixed). Then MCP `run`, asked for
+by the client lead (a one-transaction data fix with in-script asserts
+had to be typed as `! pgman run …`): `pgman run`'s checks over MCP, the
+script read once (at a git ref for a protected database) and shown
+whole, notices returned, a dry run in one rolled-back transaction; and
+in `pgman run`, `\set ON_ERROR_STOP on` skipped and an environment's
+connection named through it. Waiting on Tom's go for 0.5.6.
 
 **v0.5.5 (2026-11-19):** MCP `execute`, one INSERT, UPDATE
 or DELETE confirmed by the operator, asked for by the client lead after

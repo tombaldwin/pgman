@@ -5,6 +5,23 @@ window: PLAN.md — an item lives in exactly one of the two.
 
 ## Open
 
+### MCP run — follow-ups (2026-12-04)
+
+- **Lifting safety.toml for one MCP run.** `execute` and `apply_patches`
+  let the operator lift a read-only database or a blocking guard for
+  one run by typing the name; `run` doesn't (the operator uses `pgman
+  run` at a terminal). Tom's call whether a script should get the same.
+- **A script's notices are queued unbounded while one statement runs.**
+  `run` keeps 200 and counts the rest, but a `DO` loop that raises a
+  notice per row queues them all in memory until the statement ends.
+  Draining them as they arrive would bound it.
+- **`run`'s dry run and `COMMIT`'s deferred-constraint check.** A
+  dry-run `COMMIT` runs `SET CONSTRAINTS ALL IMMEDIATE`, which stays for
+  the rest of the dry run, so a later transaction's `INITIALLY DEFERRED`
+  constraint is checked per statement: a dry run may fail where the real
+  run wouldn't (never the other way). Restoring each constraint's own
+  mode would need the catalog.
+
 ### MCP execute — follow-ups (2026-11-17)
 
 `execute` (MCP and `pgman execute`) shipped; left:

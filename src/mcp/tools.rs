@@ -248,6 +248,7 @@ pub fn tool_table() -> Value {
     ]);
     if let Some(t) = table.as_array_mut() {
         t.extend(super::dumps::tool_entries());
+        t.push(super::run::tool_entry());
     }
     table
 }
@@ -287,6 +288,9 @@ pub fn call_timeout_secs(tool: &str) -> u64 {
         "apply_patches" => 1800,
         // The operator's answer, then one statement.
         "execute" => 600,
+        // The operator's answer, then a script (its statements capped
+        // at 10 minutes each; it carries on past this, and is logged).
+        "run" => 1800,
         // The operator's answer, then a whole dump or restore.
         "dump" | "restore" => 7200,
         // sts, configure, then three listings, each bounded by the CLI.
@@ -312,6 +316,7 @@ impl Server {
             "environment_logs" => tool_environment_logs(args).await,
             "apply_patches" => self.tool_apply_patches(args).await,
             "execute" => self.tool_execute(args).await,
+            "run" => self.tool_run(args).await,
             "dump" => self.tool_dump(args).await,
             "restore" => self.tool_restore(args).await,
             "environments_discover" => tool_environments_discover(args, self.cwd.clone()).await,
@@ -760,12 +765,12 @@ impl Server {
             "client": {
                 "name": client.0,
                 "declared_elicitation": client.1,
-                "note": "apply_patches, execute, dump and restore ask the operator through elicitation, and are refused without it",
+                "note": "apply_patches, execute, run, dump and restore ask the operator through elicitation, and are refused without it",
             },
             "write_surface": if self.opts.read_only {
-                "none — --read-only: environments_save, apply_patches, execute, dump and restore are refused"
+                "none — --read-only: environments_save, apply_patches, execute, run, dump and restore are refused"
             } else {
-                "environments_save appends discovered environments to environments.toml; apply_patches runs an environment's pending patches and execute one INSERT, UPDATE or DELETE, each once the operator confirms through elicitation, on a database safety.toml lets write (or the operator lifts that for the run); dump writes a dump file in the working directory and restore restores one into a local, unprotected database, each once confirmed; `query` never writes, and --allow-writes is refused at startup"
+                "environments_save appends discovered environments to environments.toml; apply_patches runs an environment's pending patches, execute one INSERT, UPDATE or DELETE and run a script with its own transactions, each once the operator confirms through elicitation, on a database safety.toml lets write (or the operator lifts that for the run); dump writes a dump file in the working directory and restore restores one into a local, unprotected database, each once confirmed; `query` never writes, and --allow-writes is refused at startup"
             },
             "read_only_floor": [
                 "every `query` connection opens with default_transaction_read_only=on, whatever safety.toml says",
@@ -1575,7 +1580,7 @@ pub fn differs_from_dry_run(
 
 /// How much patch SQL the confirmation shows before it points at the
 /// files instead.
-const CONFIRM_SQL_BUDGET: usize = 6000;
+pub(super) const CONFIRM_SQL_BUDGET: usize = 6000;
 
 /// Why confirming `plan` takes the environment's name typed: the plan's
 /// own reasons, or SQL past what the question shows — a tick for
@@ -1622,7 +1627,7 @@ pub fn confirmed(
 
 /// The database an `execute` call names: `environment`, `server` and
 /// `database`, or `connection`, never both. Pure.
-fn execute_named(args: &Value) -> Result<crate::inventory::execute::Named, String> {
+pub(super) fn execute_named(args: &Value) -> Result<crate::inventory::execute::Named, String> {
     use crate::inventory::execute::Named;
     let has = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
     match (has("connection"), ["environment", "server", "database"].map(has)) {
@@ -2206,7 +2211,7 @@ pub fn with_replica(json_text: String, replica: Option<ReplicaState>) -> String 
 }
 
 /// A required string argument.
-fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(super) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing required argument '{key}'"))
@@ -2592,14 +2597,15 @@ mod tests {
         for d in tool_table().as_array().unwrap() {
             let desc = d["description"].as_str().unwrap();
             assert!(desc.contains("CAVEATS:"), "{} has no CAVEATS", d["name"]);
-            // Five tools write: a config file, an environment's patches,
-            // one statement, a dump file, a local database.
+            // Six tools write: a config file, an environment's patches,
+            // one statement, a dump file, a local database, a script.
             let writes = [
                 "environments_save",
                 "apply_patches",
                 "execute",
                 "dump",
                 "restore",
+                "run",
             ]
             .contains(&d["name"].as_str().unwrap_or(""));
             assert_eq!(d["annotations"]["readOnlyHint"], !writes, "{}", d["name"]);
@@ -2624,7 +2630,8 @@ mod tests {
                 "environments_discover",
                 "environments_save",
                 "dump",
-                "restore"
+                "restore",
+                "run"
             ]
         );
     }
