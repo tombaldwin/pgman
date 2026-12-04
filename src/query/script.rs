@@ -550,13 +550,54 @@ pub fn acts_on_server(stmt: &str) -> Option<&'static str> {
         if body.iter().any(|w| w == "call") {
             return Some("CALLs a procedure from a DO or function body, which pgman can't read");
         }
-        // Statements Postgres runs read-only that act on the server, as
-        // statements of the body (plpgsql runs COPY, LOAD, CHECKPOINT):
-        // the body's code, its own strings taken out.
+        // Code defined inside the body (a function, trigger or rule of its
+        // own, a body quoted inside it) would carry statements and a
+        // language the checks below read one level deep only. A data fix
+        // doesn't need it: refused.
         let body_code: Vec<String> = literals
             .iter()
             .flat_map(|l| crate::safety::code_tokens(&crate::safety::strip_sql_comments(l)))
             .collect();
+        let nested = literals.iter().any(|l| {
+            crate::safety::scan(l)
+                .iter()
+                .any(|sp| sp.kind == SpanKind::DollarQuoted)
+        });
+        // CREATE [OR REPLACE] [CONSTRAINT|TRUSTED|PROCEDURAL] <kind>.
+        let defines = body_code.iter().enumerate().any(|(i, w)| {
+            w == "create"
+                && body_code[i + 1..]
+                    .iter()
+                    .find(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "or" | "replace" | "constraint" | "trusted" | "procedural"
+                        )
+                    })
+                    .is_some_and(|k| {
+                        matches!(
+                            k.as_str(),
+                            "function"
+                                | "procedure"
+                                | "trigger"
+                                | "rule"
+                                | "language"
+                                | "aggregate"
+                                | "operator"
+                                | "cast"
+                                | "extension"
+                                | "event"
+                        )
+                    })
+        });
+        if nested || defines {
+            return Some(
+                "defines code inside a DO or function body (a function, trigger or rule of its own, or a body quoted inside it), which pgman reads one level deep only",
+            );
+        }
+        // Statements Postgres runs read-only that act on the server, as
+        // statements of the body (plpgsql runs COPY, LOAD, CHECKPOINT):
+        // the body's code, its own strings taken out.
         if body_code
             .iter()
             .any(|w| matches!(w.as_str(), "copy" | "load" | "checkpoint"))
@@ -1001,6 +1042,11 @@ mod tests {
             "DO $$ BEGIN CHECKPOINT; END $$;\n",
             "DO LANGUAGE 'plperl' $$ 1; $$;\n",
             "DO LANGUAGE e'plperl' $$ 1; $$;\n",
+            // Code defined inside a body, at any depth or quoting.
+            "DO $$ BEGIN CREATE FUNCTION g() RETURNS void LANGUAGE plpgsql AS $x$ BEGIN COPY t TO PROGRAM 'cat'; END $x$; PERFORM g(); END $$;\n",
+            "DO $$ BEGIN CREATE FUNCTION g() RETURNS void LANGUAGE plperlu AS $x$ system('id'); $x$; PERFORM g(); END $$;\n",
+            "DO $$ BEGIN CREATE FUNCTION g() RETURNS void LANGUAGE plpgsql AS 'BEGIN COPY t TO PROGRAM ''cat''; END'; PERFORM g(); END $$;\n",
+            "DO $a$ BEGIN PERFORM 1; $b$ x $b$; END $a$;\n",
         ] {
             let e = lift(sql).unwrap_err();
             assert!(e.contains("A one-run lift doesn't answer it"), "{sql}: {e}");
@@ -1024,6 +1070,8 @@ mod tests {
             "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;\n",
             "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.kind = 'execute') EXECUTE FUNCTION f();\n",
             "DO $$ BEGIN RAISE NOTICE 'copy %', 1; END $$;\n",
+            // A temp table made in a body, a column named language.
+            "DO $$ BEGIN CREATE TEMP TABLE w (language text, function text); END $$;\n",
         ] {
             assert!(lift(sql).is_ok(), "{sql}: {:?}", lift(sql).err());
         }

@@ -26,8 +26,8 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
   `CALL`, a unicode-escaped name, a change to
   `standard_conforming_strings`, or, in a `DO` block or a function the
   script creates, another language than PL/pgSQL or SQL, an `E''` string
-  with backslash escapes, or `EXECUTE`, `CALL`, `COPY`, `LOAD`,
-  `CHECKPOINT` or `ALTER SYSTEM` in its body.
+  with backslash escapes, `EXECUTE`, `CALL`, `COPY`, `LOAD`,
+  `CHECKPOINT` or `ALTER SYSTEM` in its body, or code defined inside it.
 
 ## [0.5.6] — 2026-12-04
 

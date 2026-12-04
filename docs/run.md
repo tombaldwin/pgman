@@ -63,7 +63,8 @@ unicode-escaped name; changing `standard_conforming_strings`; and in a
 `DO` block or a function the script creates, a language other than
 PL/pgSQL or SQL, an `E''` string with backslash escapes (quote the body
 with `$$`), or `EXECUTE`, `CALL`, `COPY`, `LOAD`, `CHECKPOINT` or
-`ALTER SYSTEM` in its body. A `DO` block that counts, checks and changes rows is lifted
+`ALTER SYSTEM` in its body, or code defined inside its body (a
+function, trigger or rule of its own, or a body quoted inside it). A `DO` block that counts, checks and changes rows is lifted
 like any other statement. Otherwise a lift lets the script do whatever
 the database role may (`SET ROLE`, `SET session_replication_role`
 included), as running it with `read_only = false` would.
