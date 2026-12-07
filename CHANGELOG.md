@@ -8,6 +8,10 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ## [0.5.7] — 2026-12-07
 
+### Security
+
+- serde_json 1.0.157, for RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ### Fixed
 
 - The functions that run a query given as text (`query_to_xml`,
