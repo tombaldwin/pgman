@@ -6,6 +6,8 @@ to follow [Semantic Versioning](https://semver.org/) once it reaches 1.0.
 
 ## [Unreleased]
 
+## [0.5.7] — 2026-12-07
+
 ### Fixed
 
 - The functions that run a query given as text (`query_to_xml`,
@@ -1629,7 +1631,8 @@ ratatui 0.30, crossterm 0.29, reqwest 0.12 (rustls only), `tb-tui-common`
 0.2 shared with ebman. `toml` 1.x is used but saved-query files are
 written with TOML 1.0-compatible escapes, pinned by test.
 
-[Unreleased]: https://github.com/tombaldwin/pgman/compare/v0.5.6...HEAD
+[Unreleased]: https://github.com/tombaldwin/pgman/compare/v0.5.7...HEAD
+[0.5.7]: https://github.com/tombaldwin/pgman/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/tombaldwin/pgman/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/tombaldwin/pgman/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/tombaldwin/pgman/compare/v0.5.3...v0.5.4

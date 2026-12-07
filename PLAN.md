@@ -73,6 +73,18 @@ plus three MEDIUMs and four LOWs, all fixed. Follow-ups are in
 BACKLOG.md → "Patch files at a git ref". Released as **0.5.4**
 (2026-11-16) on Tom's "Ship".
 
+**v0.5.7 (2026-12-07):** the client lead's first real `run` on 0.5.6
+was refused: a lift treated every `DO` block as opaque, which ruled out
+the asserting scripts `run` is for. Three Fable reviews of reading a
+`DO` body found seven HIGHs between them (escapes the server decodes,
+utility statements and code defined inside a body); Tom then chose an
+allowlist: a lifted body is `$$`-quoted PL/pgSQL whose statements start
+with a query, DML or PL/pgSQL's own statements (its review: no HIGH,
+MEDIUMs and LOWs fixed). The functions that run SQL given as text
+(`query_to_xml`, `crosstab`, dblink's, adminpack's writers) now count as
+acting on the server everywhere. Released as **0.5.7** (2026-12-07) on
+Tom's "ship".
+
 **v0.5.6 (2026-12-04):** the client lead reported that one
 mistyped name locked `execute` out of a database until the MCP server
 restarted; `dump` and `restore` did the same. Now only a Decline is
